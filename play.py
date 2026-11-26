@@ -1,0 +1,275 @@
+"""
+Hide & Seek: set hyperparameters in the terminal, then play.
+
+    python play.py             # prompts for the hyperparameters (Enter = keep default)
+    python play.py --defaults  # skip the prompts except grid size (always required)
+    python play.py --text      # play in the terminal instead of a pygame window
+
+Controls (pygame):  arrows / WASD = move,  SPACE = wait,  E = eat,  X = special,  F = fog on/off,  F11 = fullscreen/window,  R = new game,  ESC = quit
+Controls (text):    w a s d = move,  (blank) = wait,  e = eat,  x = special,  f = fog on/off,  q = quit
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+
+import numpy as np
+
+from agents import ScriptedHider, ScriptedSeeker
+from gridworld import (DOWN, EAT, HIDER, LEFT, RIGHT, SEEKER, SPECIAL, UP, WAIT, GridConfig, HideSeekEnv)
+
+# --------------------------------------------------------------------------- terminal prompts
+# The only player-set hyperparameters: (key, label, type, lo, hi, default, hint)
+# Everything else (rewards, trap/ice/leap rules, view ranges, ...) stays at the GridConfig defaults.
+MIN_SIZE, MAX_SIZE = 30, 100
+REQUIRED = object()          # marker: no default, the player must type a value
+
+GROUPS = {
+    "Grid": [
+        ("size", "Grid size n (n x n), REQUIRED", int, MIN_SIZE, MAX_SIZE, REQUIRED, f"{MIN_SIZE}-{MAX_SIZE}; needs a big world to look right, e.g. 40"),
+    ],
+    "Energy": [
+        ("max_energy", "Energy limit", int, 1, 100, 10, ""),
+        ("energy_interval", "Energy interval (steps until 1 energy is lost)", int, 1, 100, 4, "timer resets after each loss"),
+    ],
+    "Terrain": [
+        ("wall_density", "Wall density", float, 0, 1, 0.15, "fraction of cells that are walls, 0 to 1"),
+        ("wall_glob", "Wall glob size", float, 0, 1, 0.5, "0 = scattered cells, 1 = big blobs"),
+        ("ice_density", "Ice density", float, 0, 1, 0.10, "fraction of cells that are ice, 0 to 1"),
+        ("ice_glob", "Ice glob size", float, 0, 1, 0.5, "0 = scattered, 1 = big patches"),
+    ],
+    "Food": [
+        ("n_food", "Food supply (cells with food)", int, 0, 500, 4, ""),
+        ("food_respawn", "Food respawn interval (steps)", int, 1, 1000, 25, ""),
+    ],
+    "Special abilities": [
+        ("special_hider", "Chance the hider has its special (trap) each episode", float, 0, 1, 1.0, "0 = never, 1 = always"),
+        ("special_seeker", "Chance the seeker has its special (leap) each episode", float, 0, 1, 1.0, "0 = never, 1 = always"),
+    ],
+}
+
+
+def ask(key, label, typ, lo, hi, default, hint):
+    """Prompt until valid. Enter keeps the default. Non-interactive input falls back to the default."""
+    required = default is REQUIRED
+    shown = "auto" if default is None else default
+    prompt = f"  {label}" + ("" if required else f" [{shown}]") + (f"  ({hint})" if hint else "") + ": "
+    while True:
+        try:
+            raw = input(prompt).strip()
+        except EOFError:
+            if required:
+                sys.exit(f"\n{label.split(',')[0]} has no default: type a number between {lo} and {hi}.")
+            return default
+        if raw == "":
+            if required:
+                print(f"    Required: enter a number between {lo} and {hi}.")
+                continue
+            return default
+        try:
+            val = typ(raw)
+        except ValueError:
+            print(f"    Enter a {'whole number' if typ is int else 'number'}.")
+            continue
+        if not lo <= val <= hi:
+            print(f"    Must be between {lo} and {hi}.")
+            continue
+        return val
+
+
+def collect_config(use_defaults: bool) -> GridConfig:
+    vals = {x[0]: x[5] for items in GROUPS.values() for x in items}
+    if use_defaults:
+        print("\nGrid size has no default (the world must be large):")
+        vals["size"] = ask(*GROUPS["Grid"][0])
+    else:
+        print("\nSet the hyperparameters. Press Enter to keep the value in [brackets].")
+        for name, items in GROUPS.items():
+            print(f"\n-- {name} --")
+            for it in items:
+                vals[it[0]] = ask(*it)
+    special = {HIDER: vals.pop("special_hider"), SEEKER: vals.pop("special_seeker")}
+    return GridConfig(special_prob=special, **vals)
+
+
+def choose_role() -> str:
+    print("\nChoose how to play:")
+    print("  1) Hider   - survive until time runs out")
+    print("  2) Seeker  - catch the hider")
+    print("  3) Watch   - scripted agents play each other")
+    while True:
+        try:
+            raw = input("Enter 1, 2 or 3 [1]: ").strip() or "1"
+        except EOFError:
+            raw = "1"
+        if raw in ("1", "2", "3"):
+            return {"1": HIDER, "2": SEEKER, "3": "watch"}[raw]
+        print("  Please enter 1, 2 or 3.")
+
+
+# --------------------------------------------------------------------------- game helpers
+def make_agents(cfg: GridConfig, seed=None):
+    kw = dict(max_energy=cfg.max_energy, special_cost=cfg.special_cost, leap_dist=cfg.leap_dist)
+    return ScriptedHider(seed=seed, **kw), ScriptedSeeker(seed=None if seed is None else seed + 1, **kw)
+
+
+def result_text(role, info, rewards_total):
+    caught = info[HIDER]["caught"]
+    if role == "watch":
+        won = "Seeker caught the hider." if caught else "Hider survived!"
+    else:
+        you_won = (not caught) if role == HIDER else caught
+        won = ("You win! " if you_won else "You lose. ") + ("Hider was caught." if caught else "Hider survived.")
+    return f"{won}  Return: " + ", ".join(f"{k} {v:+.2f}" for k, v in rewards_total.items())
+
+
+def caption_for(role, cfg):
+    if role == HIDER:
+        return "Hider: arrows/WASD move, SPACE wait, E eat, X trap, F fog on/off"
+    if role == SEEKER:
+        return "Seeker: arrows/WASD move, SPACE wait, E eat, X leap, F fog on/off"
+    return "Watching scripted agents. ESC to quit"
+
+
+# --------------------------------------------------------------------------- pygame game
+def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, step_delay: float = 0.15):
+    import pygame
+    env = HideSeekEnv(cfg, render_mode="human")
+    hider_ai, seeker_ai = make_agents(cfg, cfg.seed)
+    keymap = {pygame.K_LEFT: LEFT, pygame.K_a: LEFT, pygame.K_RIGHT: RIGHT, pygame.K_d: RIGHT,
+              pygame.K_UP: UP, pygame.K_w: UP, pygame.K_DOWN: DOWN, pygame.K_s: DOWN,
+              pygame.K_SPACE: WAIT, pygame.K_e: EAT, pygame.K_x: SPECIAL}
+    get_events = event_source or pygame.event.get
+    clock, running = None, True
+    results = []
+    fog_on = False                       # full map by default; F limits the view to your agent's window
+
+    while running:
+        obs, _ = env.reset()
+        hider_ai.reset(); seeker_ai.reset()
+        totals = {HIDER: 0.0, SEEKER: 0.0}
+        info, over, last_step, flash = None, False, 0.0, ""
+        fog = role if (fog_on and role != "watch") else None
+        env.render(fog_for=fog, caption=caption_for(role, cfg))
+        clock = pygame.time.Clock()
+        while running:
+            human_action = None
+            for ev in get_events():
+                if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, pygame.K_q)):
+                    running = False
+                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_F11:
+                    pygame.display.toggle_fullscreen()
+                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_f and role != "watch":
+                    fog_on = not fog_on
+                elif ev.type == pygame.KEYDOWN and over and ev.key == pygame.K_r:
+                    over = None
+                elif ev.type == pygame.KEYDOWN and not over and ev.key in keymap and role != "watch":
+                    human_action = keymap[ev.key]
+            if not running or over is None:
+                break
+            if not over:
+                acts = None
+                if role == "watch":
+                    if time.time() - last_step >= step_delay:
+                        acts = {HIDER: hider_ai.act(obs[HIDER]), SEEKER: seeker_ai.act(obs[SEEKER])}
+                        last_step = time.time()
+                elif human_action is not None:
+                    acts = {role: human_action}
+                    other = SEEKER if role == HIDER else HIDER
+                    acts[other] = (seeker_ai if other == SEEKER else hider_ai).act(obs[other])
+                if acts:
+                    obs, rew, term, trunc, info = env.step(acts)
+                    flash = info[role]["note"] if role != "watch" else ""
+                    for a in rew:
+                        totals[a] += rew[a]
+                    if not env.agents:
+                        over = True
+                        results.append(result_text(role, info, totals))
+                        print(results[-1])
+            fog = role if (fog_on and role != "watch") else None
+            cap = (results[-1] + "   R = play again, ESC = quit") if over else (flash or caption_for(role, cfg))
+            env.render(fog_for=None if over else fog, caption=cap)
+            clock.tick(fps)
+    env.close()
+    return results
+
+
+# --------------------------------------------------------------------------- text game (no pygame needed)
+def run_text(cfg: GridConfig, role: str, inputs=None):
+    env = HideSeekEnv(cfg, render_mode="ansi")
+    hider_ai, seeker_ai = make_agents(cfg, cfg.seed)
+    keymap = {"w": UP, "a": LEFT, "s": DOWN, "d": RIGHT, "": WAIT, "e": EAT, "x": SPECIAL}
+    results, read = [], inputs.__next__ if inputs else (lambda: input("move> ").strip().lower())
+    fog_on = False
+    while True:
+        obs, _ = env.reset()
+        hider_ai.reset(); seeker_ai.reset()
+        totals, info = {HIDER: 0.0, SEEKER: 0.0}, None
+        print(f"\nNew game. {caption_for(role, cfg).replace('arrows/WASD', 'WASD')}")
+        while env.agents:
+            print(f"\nt={env.t}/{cfg.max_steps}\n" + env.render_ascii(fog_for=role if (fog_on and role != "watch") else None))
+            if role == "watch":
+                acts = {HIDER: hider_ai.act(obs[HIDER]), SEEKER: seeker_ai.act(obs[SEEKER])}
+                time.sleep(0.05)
+            else:
+                try:
+                    key = read()
+                except (EOFError, StopIteration):
+                    return results
+                if key == "q":
+                    return results
+                if key == "f":
+                    fog_on = not fog_on
+                    continue
+                if key not in keymap:
+                    print("  Use w a s d, e, x, f (fog), Enter (wait), or q.")
+                    continue
+                other = SEEKER if role == HIDER else HIDER
+                acts = {role: keymap[key], other: (seeker_ai if other == SEEKER else hider_ai).act(obs[other])}
+            obs, rew, term, trunc, info = env.step(acts)
+            if role != "watch" and info[role]["note"]:
+                print("  " + info[role]["note"])
+            for a in rew:
+                totals[a] += rew[a]
+        print("\n" + env.render_ascii())
+        results.append(result_text(role, info, totals))
+        print(results[-1])
+        try:
+            again = (read() if inputs else input("Play again? [y/N]: ")).strip().lower()
+        except (EOFError, StopIteration):
+            return results
+        if not again.startswith("y"):
+            return results
+
+
+# --------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description="Hide & Seek gridworld")
+    ap.add_argument("--defaults", action="store_true", help="skip the hyperparameter prompts")
+    ap.add_argument("--text", action="store_true", help="play in the terminal (no pygame needed)")
+    args = ap.parse_args()
+
+    print("=== Hide & Seek ===")
+    try:
+        cfg = collect_config(args.defaults)
+        role = choose_role()
+    except KeyboardInterrupt:
+        print("\nBye.")
+        return
+
+    use_text = args.text
+    if not use_text:
+        try:
+            import pygame  # noqa: F401
+        except ImportError:
+            print("\npygame is not installed, so playing in the terminal instead. (pip install pygame for the window.)")
+            use_text = True
+    try:
+        (run_text if use_text else run_pygame)(cfg, role)
+    except KeyboardInterrupt:
+        print("\nBye.")
+
+
+if __name__ == "__main__":
+    main()
