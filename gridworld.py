@@ -10,7 +10,10 @@ obs[agent] is a dict (egocentric window + own status); dicts are keyed by "hider
 Run `python play.py` to set hyperparameters in the terminal and play.
 
 Cell types : OPEN, WALL, TRAP, ICE, FOOD
-Energy     : -1 every `energy_interval` steps (timer resets after each loss); special moves cost extra
+Energy     : -1 every `energy_interval` ACTIVE steps per agent (timer resets after each loss). Waiting or being
+             frozen in a trap does not advance the timer, so a still agent keeps its energy. Special moves cost extra.
+             An agent whose energy reaches 0 starves and the episode ends: a starved hider loses (like being
+             caught), a starved seeker loses (like a time-out). info[...]['outcome'] says which happened.
 Actions    : LEFT, RIGHT, UP, DOWN, WAIT, EAT, SPECIAL
              SPECIAL = place a trap (hider) / leap 3 cells in facing direction (seeker)
 """
@@ -46,9 +49,8 @@ class GridConfig:
     food_scale: float = 10.0        # eating restores max(1, round(food_scale / (1 + energy))): lower energy -> bigger gain
     # energy
     max_energy: int = 10
-    energy_interval: int = 4        # steps until the agent loses 1 energy (timer resets on each loss)
+    energy_interval: int = 4        # active (non-WAIT, not frozen) steps until the agent loses 1 energy; timer resets on each loss
     special_cost: int = 2
-    starve_penalty: float = 0.05    # per-step reward penalty while energy == 0
     # dynamics
     trap_stall: int = 3             # steps an agent is frozen after entering a trap
     trap_consumed: bool = True      # trap disappears once triggered
@@ -58,7 +60,7 @@ class GridConfig:
     # observability
     view_range: dict = field(default_factory=lambda: {HIDER: 3, SEEKER: 3})  # Chebyshev radius
     # episode
-    max_steps: int = 100
+    max_steps: int = 1000
     min_spawn_dist: int | None = None  # min Manhattan distance between agents at reset (None -> size // 2)
     # rewards
     catch_reward: float = 10.0      # seeker +, hider -
@@ -93,6 +95,7 @@ class HideSeekEnv:
     def __init__(self, config: GridConfig | None = None, render_mode: str | None = None):
         self.cfg = config or GridConfig()
         self.render_mode = render_mode
+        self.auto_render = True            # play.py turns this off and draws each frame itself
         self.possible_agents = [HIDER, SEEKER]
         self.agents: list[str] = []
         self.rng = np.random.default_rng(self.cfg.seed)
@@ -283,17 +286,28 @@ class HideSeekEnv:
                 self.food_timers[st["pos"]] = cfg.food_respawn
             else:
                 reward -= cfg.empty_eat_penalty
-        elif action == SPECIAL and st["has_special"] and st["energy"] >= cfg.special_cost:
-            if name == HIDER:                    # place a trap on the current (open) cell
-                if self.can_place_trap(st["pos"]):
+        elif action == SPECIAL:
+            what = "trap" if name == HIDER else "leap"
+            if not st["has_special"]:
+                self.notes[name] = f"No {what} ability this episode."
+            elif st["energy"] < cfg.special_cost:
+                self.notes[name] = f"Not enough energy for a {what} (costs {cfg.special_cost})."
+            elif name == HIDER:                  # place a trap on the current (open) cell
+                if self.grid[st["pos"]] != OPEN:
+                    self.notes[name] = "Traps go on bare grass only (not on food, ice or an existing trap)."
+                elif self.can_place_trap(st["pos"]):
                     self.grid[st["pos"]] = TRAP
                     st["energy"] -= cfg.special_cost
+                    self.notes[name] = "Trap set! Step off it - you would be stalled too."
                 else:
                     self.notes[name] = "Can't place a trap here: it needs a free cell to walk around it."
             else:                                # seeker: leap in facing direction
                 st["energy"] -= cfg.special_cost
+                before = st["pos"]
                 if self._move(name, st["facing"], cfg.leap_dist):
                     return reward, True
+                moved = abs(st["pos"][0] - before[0]) + abs(st["pos"][1] - before[1])
+                self.notes[name] = f"Leaped {moved} cell{'s' if moved != 1 else ''}!" if moved else "Leap blocked by a wall."
                 self._land(name)
         return reward, False                     # WAIT / invalid special = no-op
 
@@ -304,21 +318,26 @@ class HideSeekEnv:
         rewards = {a: 0.0 for a in self.possible_agents}
         self.notes = {}
         caught = False
+        active = {HIDER: False, SEEKER: False}   # did the agent act this step? (WAIT / trap-frozen steps don't count)
         for name in (HIDER, SEEKER):             # fixed resolution order
-            r, caught = self._act(name, int(actions.get(name, WAIT)))
+            a = int(actions.get(name, WAIT))
+            active[name] = a != WAIT and self.state[name]["stall"] == 0
+            r, caught = self._act(name, a)
             rewards[name] += r
             if caught:
                 break
 
-        # energy clock + starvation
+        # energy clock; an agent at 0 energy starves and the episode ends
+        starved = []
         for name in self.possible_agents:
             st = self.state[name]
-            st["tick"] += 1
+            if active[name]:                     # each agent's own countdown, advanced only by its own actions
+                st["tick"] += 1
             if st["tick"] >= cfg.energy_interval:
                 st["tick"] = 0
                 st["energy"] = max(0, st["energy"] - 1)
-            if st["energy"] == 0:
-                rewards[name] -= cfg.starve_penalty
+            if st["energy"] == 0 and not caught:
+                starved.append(name)
 
         # food regrowth
         for pos in list(self.food_timers):
@@ -329,24 +348,31 @@ class HideSeekEnv:
                     self.grid[pos] = FOOD
 
         self.t += 1
-        timeout = (not caught) and self.t >= cfg.max_steps
-        if caught:
+        hider_starved = HIDER in starved and SEEKER not in starved      # if both starve at once, the hider wins
+        seeker_starved = SEEKER in starved
+        timeout = (not caught) and (not starved) and self.t >= cfg.max_steps
+        if caught or hider_starved:
+            outcome = "caught" if caught else "hider_starved"
             rewards[SEEKER] += cfg.catch_reward
             rewards[HIDER] -= cfg.catch_reward
         else:
+            outcome = "seeker_starved" if seeker_starved else ("timeout" if timeout else "running")
             rewards[HIDER] += cfg.survive_reward
-            if timeout:
+            if timeout or seeker_starved:
                 rewards[SEEKER] -= cfg.timeout_penalty
+        terminated = caught or bool(starved)
 
-        terminations = {a: caught for a in self.possible_agents}
+        terminations = {a: terminated for a in self.possible_agents}
         truncations = {a: timeout for a in self.possible_agents}
         obs = {a: self._obs(a) for a in self.possible_agents}
         infos = {a: self._info(a) for a in self.possible_agents}
         for a in self.possible_agents:
             infos[a]["caught"] = caught
-        if caught or timeout:
+            infos[a]["outcome"] = outcome
+            infos[a]["hider_lost"] = caught or hider_starved
+        if terminated or timeout:
             self.agents = []
-        if self.render_mode == "human":
+        if self.render_mode == "human" and self.auto_render:
             self.render()
         return obs, rewards, terminations, truncations, infos
 

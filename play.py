@@ -16,7 +16,8 @@ import time
 
 import numpy as np
 
-from agents import ScriptedHider, ScriptedSeeker
+from agents import ScriptedSeeker
+from astar import AStarHider
 from gridworld import (DOWN, EAT, HIDER, LEFT, RIGHT, SEEKER, SPECIAL, UP, WAIT, GridConfig, HideSeekEnv)
 
 # --------------------------------------------------------------------------- terminal prompts
@@ -31,7 +32,7 @@ GROUPS = {
     ],
     "Energy": [
         ("max_energy", "Energy limit", int, 1, 100, 10, ""),
-        ("energy_interval", "Energy interval (steps until 1 energy is lost)", int, 1, 100, 4, "timer resets after each loss"),
+        ("energy_interval", "Energy interval (active steps until 1 energy is lost)", int, 15, 100, 20, "only moving/eating/special steps count; waiting is free"),
     ],
     "Terrain": [
         ("wall_density", "Wall density", float, 0, 1, 0.15, "fraction of cells that are walls, 0 to 1"),
@@ -40,7 +41,7 @@ GROUPS = {
         ("ice_glob", "Ice glob size", float, 0, 1, 0.5, "0 = scattered, 1 = big patches"),
     ],
     "Food": [
-        ("n_food", "Food supply (cells with food)", int, 0, 500, 4, ""),
+        ("n_food", "Food supply (cells with food)", int, 5, 500, 10, ""),
         ("food_respawn", "Food respawn interval (steps)", int, 1, 1000, 25, ""),
     ],
     "Special abilities": [
@@ -109,49 +110,71 @@ def choose_role() -> str:
 
 
 # --------------------------------------------------------------------------- game helpers
-def make_agents(cfg: GridConfig, seed=None):
+def make_agents(cfg: GridConfig, env: HideSeekEnv, seed=None):
+    """Computer opponents. The hider is the A* agent (it reads the full map from `env`); the seeker is the
+    observation-only scripted agent. Swap in a learning seeker here once you have one."""
     kw = dict(max_energy=cfg.max_energy, special_cost=cfg.special_cost, leap_dist=cfg.leap_dist)
-    return ScriptedHider(seed=seed, **kw), ScriptedSeeker(seed=None if seed is None else seed + 1, **kw)
+    return AStarHider(env, seed=seed), ScriptedSeeker(seed=None if seed is None else seed + 1, **kw)
 
 
 def result_text(role, info, rewards_total):
-    caught = info[HIDER]["caught"]
+    outcome = info[HIDER]["outcome"]
+    lost = info[HIDER]["hider_lost"]                     # hider caught or starved
+    what = {"caught": "Seeker caught the hider.", "hider_starved": "Hider ran out of energy.",
+            "seeker_starved": "Seeker ran out of energy.", "timeout": "Hider survived!"}[outcome]
     if role == "watch":
-        won = "Seeker caught the hider." if caught else "Hider survived!"
+        won = what
     else:
-        you_won = (not caught) if role == HIDER else caught
-        won = ("You win! " if you_won else "You lose. ") + ("Hider was caught." if caught else "Hider survived.")
+        you_won = (not lost) if role == HIDER else lost
+        won = ("You win! " if you_won else "You lose. ") + what
     return f"{won}  Return: " + ", ".join(f"{k} {v:+.2f}" for k, v in rewards_total.items())
 
 
-def caption_for(role, cfg):
-    if role == HIDER:
-        return "Hider: arrows/WASD move, SPACE wait, E eat, X trap, F fog on/off"
-    if role == SEEKER:
-        return "Seeker: arrows/WASD move, SPACE wait, E eat, X leap, F fog on/off"
-    return "Watching scripted agents. ESC to quit"
+def special_status(role, obs, cfg):
+    """One-line status of the player's special move, shown in the caption."""
+    if role == "watch":
+        return ""
+    what = "trap" if role == HIDER else "leap"
+    o = obs[role]
+    if not o["special"]:
+        return f"X {what}: no ability this episode"
+    if o["energy"] < cfg.special_cost:
+        return f"X {what}: need {cfg.special_cost} energy"
+    if role == HIDER and not o["can_trap"]:
+        return "X trap: not possible on this cell"
+    return f"X {what}: READY (costs {cfg.special_cost})"
+
+
+def caption_for(role, cfg, obs=None):
+    if role == "watch":
+        return "Watching scripted agents.  F = cycle view (full / hider / seeker),  ESC = quit"
+    keys = {HIDER: "Hider: arrows/WASD move, SPACE wait, E eat, X trap, F fog",
+            SEEKER: "Seeker: arrows/WASD move, SPACE wait, E eat, X leap, F fog"}[role]
+    status = special_status(role, obs, cfg) if obs else ""
+    return keys + ("   |   " + status if status else "")
 
 
 # --------------------------------------------------------------------------- pygame game
 def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, step_delay: float = 0.15):
     import pygame
     env = HideSeekEnv(cfg, render_mode="human")
-    hider_ai, seeker_ai = make_agents(cfg, cfg.seed)
+    env.show_both_energy = (role == "watch")
+    env.auto_render = False                  # this loop draws every frame itself (with fog / caption)
+    hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed)
     keymap = {pygame.K_LEFT: LEFT, pygame.K_a: LEFT, pygame.K_RIGHT: RIGHT, pygame.K_d: RIGHT,
               pygame.K_UP: UP, pygame.K_w: UP, pygame.K_DOWN: DOWN, pygame.K_s: DOWN,
               pygame.K_SPACE: WAIT, pygame.K_e: EAT, pygame.K_x: SPECIAL}
     get_events = event_source or pygame.event.get
     clock, running = None, True
     results = []
-    fog_on = False                       # full map by default; F limits the view to your agent's window
+    fog_view = None                      # full map by default; F limits the view (your agent's, or cycles in watch mode)
 
     while running:
         obs, _ = env.reset()
         hider_ai.reset(); seeker_ai.reset()
         totals = {HIDER: 0.0, SEEKER: 0.0}
         info, over, last_step, flash = None, False, 0.0, ""
-        fog = role if (fog_on and role != "watch") else None
-        env.render(fog_for=fog, caption=caption_for(role, cfg))
+        env.render(fog_for=fog_view, caption=caption_for(role, cfg, obs))
         clock = pygame.time.Clock()
         while running:
             human_action = None
@@ -160,8 +183,11 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
                     running = False
                 elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_F11:
                     pygame.display.toggle_fullscreen()
-                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_f and role != "watch":
-                    fog_on = not fog_on
+                elif ev.type == pygame.KEYDOWN and ev.key == pygame.K_f:
+                    if role == "watch":
+                        fog_view = {None: HIDER, HIDER: SEEKER, SEEKER: None}[fog_view]
+                    else:
+                        fog_view = None if fog_view else role
                 elif ev.type == pygame.KEYDOWN and over and ev.key == pygame.K_r:
                     over = None
                 elif ev.type == pygame.KEYDOWN and not over and ev.key in keymap and role != "watch":
@@ -187,9 +213,8 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
                         over = True
                         results.append(result_text(role, info, totals))
                         print(results[-1])
-            fog = role if (fog_on and role != "watch") else None
-            cap = (results[-1] + "   R = play again, ESC = quit") if over else (flash or caption_for(role, cfg))
-            env.render(fog_for=None if over else fog, caption=cap)
+            cap = (results[-1] + "   R = play again, ESC = quit") if over else (flash or caption_for(role, cfg, obs))
+            env.render(fog_for=None if over else fog_view, caption=cap)
             clock.tick(fps)
     env.close()
     return results
@@ -198,7 +223,7 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
 # --------------------------------------------------------------------------- text game (no pygame needed)
 def run_text(cfg: GridConfig, role: str, inputs=None):
     env = HideSeekEnv(cfg, render_mode="ansi")
-    hider_ai, seeker_ai = make_agents(cfg, cfg.seed)
+    hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed)
     keymap = {"w": UP, "a": LEFT, "s": DOWN, "d": RIGHT, "": WAIT, "e": EAT, "x": SPECIAL}
     results, read = [], inputs.__next__ if inputs else (lambda: input("move> ").strip().lower())
     fog_on = False

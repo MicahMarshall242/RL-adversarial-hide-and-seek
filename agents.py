@@ -60,6 +60,111 @@ def _toward(obs, target, rng):
     return int(rng.choice(best)) if best else None
 
 
+class _MapMemory:
+    """Dead-reckoned map built only from the agent's own observations (no absolute position is given).
+    Coordinates are relative to the agent's start cell. Drift from ice slips / leaps is corrected by
+    re-aligning the current view with the remembered walls."""
+
+    def __init__(self, leap_dist=3, special_cost=2):
+        self.leap_dist, self.special_cost = leap_dist, special_cost
+        self.reset()
+
+    def reset(self):
+        self.pos, self.t = (0, 0), 0
+        self.known, self.seen_at = {}, {}          # cell -> terrain value, cell -> last time it was in view
+        self.prev = None                           # (action, stalled, energy, has_special) of the last act()
+        self.hider = None                          # (cell, time) where the other agent was last seen
+
+    def _passable(self, cell):
+        return self.known.get(cell, WALL) not in (WALL, TRAP)
+
+    def _mismatch(self, pos, obs):
+        v, R, bad = obs["view"], _center(obs), 0
+        for i in range(v.shape[0]):
+            for j in range(v.shape[1]):
+                k = self.known.get((pos[0] + i - R, pos[1] + j - R))
+                if k is not None and (k == WALL) != (v[i, j] in (-1, WALL)):
+                    bad += 1
+        return bad
+
+    def update(self, obs):
+        self.t += 1
+        if self.prev is not None:
+            a, stalled, energy, special = self.prev
+            r, c = self.pos
+            if stalled > 0:
+                pass
+            elif a in DIRS:
+                dr, dc = DIRS[a]
+                if self._passable((r + dr, c + dc)) or (r + dr, c + dc) not in self.known:
+                    self.pos = (r + dr, c + dc)
+            elif a == SPECIAL and special and energy >= self.special_cost and obs["facing"] in DIRS:
+                dr, dc = DIRS[obs["facing"]]
+                for _ in range(self.leap_dist):
+                    if self._passable((self.pos[0] + dr, self.pos[1] + dc)) or (self.pos[0] + dr, self.pos[1] + dc) not in self.known:
+                        self.pos = (self.pos[0] + dr, self.pos[1] + dc)
+                    else:
+                        break
+            if self.known and self._mismatch(self.pos, obs) > 0:       # realign after an unexpected slip
+                best = min(((abs(dr) + abs(dc), self._mismatch((self.pos[0] + dr, self.pos[1] + dc), obs), dr, dc)
+                            for dr in range(-3, 4) for dc in range(-3, 4)), key=lambda x: (x[1], x[0]))
+                self.pos = (self.pos[0] + best[2], self.pos[1] + best[3])
+        v, R = obs["view"], _center(obs)
+        for i in range(v.shape[0]):
+            for j in range(v.shape[1]):
+                cell = (self.pos[0] + i - R, self.pos[1] + j - R)
+                self.known[cell] = WALL if v[i, j] == -1 else int(v[i, j])
+                self.seen_at[cell] = self.t
+        off = _other_offset(obs)
+        if off is not None:
+            self.hider = ((self.pos[0] + off[0], self.pos[1] + off[1]), self.t)
+
+    def remember_action(self, obs, action):
+        self.prev = (action, int(obs["stalled"]), int(obs["energy"]), int(obs["special"]))
+
+    def _bfs(self, goals=None):
+        """BFS over remembered passable cells. Returns (dist, parent)."""
+        dist, parent, q = {self.pos: 0}, {}, [self.pos]
+        for cur in q:
+            for dr, dc in DIRS.values():
+                nb = (cur[0] + dr, cur[1] + dc)
+                if nb not in dist and self._passable(nb):
+                    dist[nb], parent[nb] = dist[cur] + 1, cur
+                    q.append(nb)
+        return dist, parent
+
+    def first_step(self, parent, goal):
+        if goal == self.pos or goal not in parent:
+            return None
+        cur = goal
+        while parent[cur] != self.pos:
+            cur = parent[cur]
+        d = (cur[0] - self.pos[0], cur[1] - self.pos[1])
+        return next((a for a, v in DIRS.items() if v == d), None)
+
+    def step_to(self, goal):
+        _, parent = self._bfs()
+        return self.first_step(parent, goal)
+
+    def step_to_nearest(self, kind):
+        dist, parent = self._bfs()
+        cells = [c for c in dist if self.known.get(c) == kind]
+        return self.first_step(parent, min(cells, key=dist.get)) if cells else None
+
+    def explore_step(self):
+        """Go to the nearest unexplored frontier; once everything is known, to the stalest area of the map."""
+        dist, parent = self._bfs()
+        best, best_val = None, -1e18
+        for cell, d in dist.items():
+            if d == 0:
+                continue
+            frontier = any((cell[0] + dr, cell[1] + dc) not in self.known for dr, dc in DIRS.values())
+            val = (1000.0 if frontier else self.t - self.seen_at.get(cell, 0)) - d
+            if val > best_val:
+                best, best_val = cell, val
+        return self.first_step(parent, best) if best else None
+
+
 class RandomAgent:
     def __init__(self, seed=None):
         self.rng = np.random.default_rng(seed)
@@ -107,11 +212,25 @@ class _Scripted:
 
 
 class ScriptedSeeker(_Scripted):
-    """Chases the hider when visible (leaps when lined up), refuels when low, otherwise patrols randomly."""
+    """Chases the hider when visible (leaps when lined up). Otherwise it heads for where it last saw the hider,
+    refuels from remembered food when low, and systematically explores the map (frontier search, then the
+    stalest area) using a map it builds from its own observations."""
+
+    def reset(self):
+        super().reset()
+        self.mem = _MapMemory(self.leap_dist, self.special_cost)
+
+    def act(self, obs) -> int:
+        self.mem.update(obs)
+        a = self._decide(obs)
+        self.mem.remember_action(obs, a)
+        self.last = a if a in DIRS else self.last
+        return a
 
     def _decide(self, obs):
         if obs["stalled"] > 0:
             return WAIT
+        mem, R = self.mem, _center(obs)
         off = _other_offset(obs)
         if off is not None:
             dr, dc = off
@@ -120,13 +239,23 @@ class ScriptedSeeker(_Scripted):
                      LEFT: (dc < 0 and dr == 0, -dc), RIGHT: (dc > 0 and dr == 0, dc)}[f]
             if ahead[0] and 2 <= ahead[1] <= self.leap_dist and obs["special"] and obs["energy"] >= self.special_cost:
                 return SPECIAL
-            a = _toward(obs, off, self.rng)
+            a = mem.step_to(mem.hider[0])
+            if a is None:
+                a = _toward(obs, off, self.rng)
             if a is not None:
                 return a
-        fuel = self._refuel(obs, 3)
-        if fuel is not None:
-            return fuel
-        return self._wander(obs)
+        if obs["energy"] <= 4:                                      # low on energy: go to remembered food
+            if obs["view"][R, R] == FOOD:
+                return EAT
+            a = mem.step_to_nearest(FOOD)
+            if a is not None:
+                return a
+        if mem.hider is not None and self.mem.t - mem.hider[1] <= 25 and mem.hider[0] != mem.pos:
+            a = mem.step_to(mem.hider[0])                           # check the spot where it was last seen
+            if a is not None:
+                return a
+        a = mem.explore_step()
+        return a if a is not None else self._wander(obs)
 
 
 class ScriptedHider(_Scripted):
