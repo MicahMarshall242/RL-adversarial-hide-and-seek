@@ -71,7 +71,7 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 | File | What it is |
 |---|---|
 | `gridworld.py` | the environment: `HideSeekEnv`, `GridConfig` |
-| `visuals.py` | pygame renderer (grass world, blob walls/ice, drumstick food, H / S tokens, fog) |
+| `visuals.py` | pygame renderer (grass world, walls/ice, food, H / S tokens, fog) |
 | `play.py` | terminal prompts + playable game; `make_agents` chooses the computer opponents |
 | `agents.py` | `RandomAgent`, `ScriptedSeeker` (explores with its own remembered map), `ScriptedHider` |
 | `astar.py` | `AStarHider`: oracle hider that reads the full map and flees from the seeker |
