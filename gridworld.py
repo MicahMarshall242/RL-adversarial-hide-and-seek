@@ -14,8 +14,10 @@ Energy     : -1 every `energy_interval` ACTIVE steps per agent (timer resets aft
              frozen in a trap does not advance the timer, so a still agent keeps its energy. Special moves cost extra.
              An agent whose energy reaches 0 starves and the episode ends: a starved hider loses (like being
              caught), a starved seeker loses (like a time-out). info[...]['outcome'] says which happened.
-Actions    : LEFT, RIGHT, UP, DOWN, WAIT, EAT, SPECIAL
-             SPECIAL = place a trap (hider) / leap 3 cells in facing direction (seeker)
+Actions    : LEFT, RIGHT, UP, DOWN, WAIT, EAT, TRAP, LEAP
+             TRAP = place a trap on your own cell, LEAP = jump up to 3 cells in your facing direction.
+             BOTH agents can do BOTH; each costs `special_cost` energy. An agent either has the special abilities
+             this episode or not (chance `special_prob[agent]`), and then it has both.
 """
 from __future__ import annotations
 
@@ -27,8 +29,9 @@ import numpy as np
 # ----------------------------------------------------------------------------- constants
 OPEN, WALL, TRAP, ICE, FOOD = range(5)
 CELL_NAMES = ["open", "wall", "trap", "ice", "food"]
-LEFT, RIGHT, UP, DOWN, WAIT, EAT, SPECIAL = range(7)
-ACTION_NAMES = ["left", "right", "up", "down", "wait", "eat", "special"]
+LEFT, RIGHT, UP, DOWN, WAIT, EAT, TRAP_ACT, LEAP = range(8)
+ACTION_NAMES = ["left", "right", "up", "down", "wait", "eat", "trap", "leap"]
+N_ACTIONS = 8
 DIRS = {LEFT: (0, -1), RIGHT: (0, 1), UP: (-1, 0), DOWN: (1, 0)}  # (d_row, d_col)
 PERP = {LEFT: (UP, DOWN), RIGHT: (UP, DOWN), UP: (LEFT, RIGHT), DOWN: (LEFT, RIGHT)}
 HIDER, SEEKER = "hider", "seeker"
@@ -44,12 +47,12 @@ class GridConfig:
     ice_density: float = 0.10       # fraction of all cells that are ice
     ice_glob: float = 0.5
     # food
-    n_food: int = 4                 # food supply
+    n_food: int = 8                 # food supply
     food_respawn: int = 25          # steps until an eaten cell regrows
     food_scale: float = 10.0        # eating restores max(1, round(food_scale / (1 + energy))): lower energy -> bigger gain
     # energy
     max_energy: int = 10
-    energy_interval: int = 4        # active (non-WAIT, not frozen) steps until the agent loses 1 energy; timer resets on each loss
+    energy_interval: int = 10       # active (non-WAIT, not frozen) steps until the agent loses 1 energy; timer resets on each loss
     special_cost: int = 2
     # dynamics
     trap_stall: int = 3             # steps an agent is frozen after entering a trap
@@ -68,6 +71,8 @@ class GridConfig:
     survive_reward: float = 0.1     # hider + per step survived
     eat_scale: float = 1.0          # eat reward = eat_scale / (1 + energy)
     empty_eat_penalty: float = 0.1  # eating on a non-food cell
+    shaping: float = 0.0            # training aid (0 = off): seeker gets shaping * (distance closed to the hider) on steps
+                                    # where the hider is inside the seeker's view window
     seed: int | None = None
 
 
@@ -258,6 +263,11 @@ class HideSeekEnv:
             if self.cfg.trap_consumed:
                 self.grid[st["pos"]] = OPEN
 
+    def _dist(self) -> int:
+        """Manhattan distance between the two agents."""
+        (hr, hc), (sr, sc) = self.state[HIDER]["pos"], self.state[SEEKER]["pos"]
+        return abs(hr - sr) + abs(hc - sc)
+
     def _act(self, name: str, action: int) -> tuple[float, bool]:
         """Apply one agent's action. Returns (reward, caught_other_or_got_caught)."""
         cfg, st = self.cfg, self.state[name]
@@ -286,13 +296,13 @@ class HideSeekEnv:
                 self.food_timers[st["pos"]] = cfg.food_respawn
             else:
                 reward -= cfg.empty_eat_penalty
-        elif action == SPECIAL:
-            what = "trap" if name == HIDER else "leap"
+        elif action in (TRAP_ACT, LEAP):
+            what = "trap" if action == TRAP_ACT else "leap"
             if not st["has_special"]:
                 self.notes[name] = f"No {what} ability this episode."
             elif st["energy"] < cfg.special_cost:
                 self.notes[name] = f"Not enough energy for a {what} (costs {cfg.special_cost})."
-            elif name == HIDER:                  # place a trap on the current (open) cell
+            elif action == TRAP_ACT:             # place a trap on the current (open) cell
                 if self.grid[st["pos"]] != OPEN:
                     self.notes[name] = "Traps go on bare grass only (not on food, ice or an existing trap)."
                 elif self.can_place_trap(st["pos"]):
@@ -301,7 +311,7 @@ class HideSeekEnv:
                     self.notes[name] = "Trap set! Step off it - you would be stalled too."
                 else:
                     self.notes[name] = "Can't place a trap here: it needs a free cell to walk around it."
-            else:                                # seeker: leap in facing direction
+            else:                                # leap in the facing direction
                 st["energy"] -= cfg.special_cost
                 before = st["pos"]
                 if self._move(name, st["facing"], cfg.leap_dist):
@@ -318,6 +328,7 @@ class HideSeekEnv:
         rewards = {a: 0.0 for a in self.possible_agents}
         self.notes = {}
         caught = False
+        dist_before = self._dist()
         active = {HIDER: False, SEEKER: False}   # did the agent act this step? (WAIT / trap-frozen steps don't count)
         for name in (HIDER, SEEKER):             # fixed resolution order
             a = int(actions.get(name, WAIT))
@@ -326,6 +337,11 @@ class HideSeekEnv:
             rewards[name] += r
             if caught:
                 break
+
+        if cfg.shaping and not caught:           # reward the seeker for closing in while it can see the hider
+            (hr, hc), (sr, sc) = self.state[HIDER]["pos"], self.state[SEEKER]["pos"]
+            if max(abs(hr - sr), abs(hc - sc)) <= cfg.view_range[SEEKER]:
+                rewards[SEEKER] += cfg.shaping * (dist_before - self._dist())
 
         # energy clock; an agent at 0 energy starves and the episode ends
         starved = []
@@ -391,18 +407,19 @@ class HideSeekEnv:
                     view[i + R, j + R] = self.grid[rr, cc]
                     if (rr, cc) == other["pos"]:
                         seen[i + R, j + R] = 1
-        can_trap = (name == HIDER and st["has_special"] and st["stall"] == 0
-                    and st["energy"] >= self.cfg.special_cost and self.can_place_trap(st["pos"]))
+        ready = st["has_special"] and st["stall"] == 0 and st["energy"] >= self.cfg.special_cost
+        can_trap = ready and self.grid[st["pos"]] == OPEN and self.can_place_trap(st["pos"])
+        can_leap = ready
         return {"view": view, "other": seen, "energy": st["energy"],
                 "stalled": st["stall"], "facing": st["facing"], "special": int(st["has_special"]),
-                "can_trap": int(can_trap)}
+                "can_trap": int(can_trap), "can_leap": int(can_leap)}
 
     @staticmethod
     def obs_key(obs: dict) -> tuple:
         """Hashable key for tabular methods (Q-table / MC returns). Egocentric, so no absolute position."""
         return (tuple(obs["view"].ravel().tolist()), tuple(obs["other"].ravel().tolist()),
                 int(obs["energy"]), int(obs["stalled"] > 0), int(obs["facing"]), int(obs["special"]),
-                int(obs["can_trap"]))
+                int(obs["can_trap"]), int(obs["can_leap"]))
 
     def _info(self, name: str) -> dict:
         st = self.state[name]   # full state exposed for scripted (A*) opponents / debugging only

@@ -236,7 +236,7 @@ class Renderer:
         y0 = self.world_px + 6
         maxe = env.cfg.max_energy
         bw = 150
-        if fog_for:
+        if fog_for and not getattr(env, "show_both_energy", False):
             self._energy_bar(12, y0, bw, "Your energy", env.state[fog_for]["energy"], maxe)
         else:
             self._energy_bar(12, y0, bw, "Hider energy", env.state[HIDER]["energy"], maxe)

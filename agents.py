@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from gridworld import (DIRS, DOWN, EAT, FOOD, ICE, LEFT, OPEN, RIGHT, SPECIAL, TRAP, UP, WAIT, WALL)
+from gridworld import (DIRS, DOWN, EAT, FOOD, ICE, LEAP, LEFT, OPEN, RIGHT, TRAP, TRAP_ACT, UP, WAIT, WALL)
 
 MOVES = [LEFT, RIGHT, UP, DOWN]
 
@@ -71,6 +71,7 @@ class _MapMemory:
 
     def reset(self):
         self.pos, self.t = (0, 0), 0
+        self.new_cells, self.just_spotted = 0, False   # for training bonuses: cells discovered this step / hider (re)spotted
         self.known, self.seen_at = {}, {}          # cell -> terrain value, cell -> last time it was in view
         self.prev = None                           # (action, stalled, energy, has_special) of the last act()
         self.hider = None                          # (cell, time) where the other agent was last seen
@@ -98,7 +99,7 @@ class _MapMemory:
                 dr, dc = DIRS[a]
                 if self._passable((r + dr, c + dc)) or (r + dr, c + dc) not in self.known:
                     self.pos = (r + dr, c + dc)
-            elif a == SPECIAL and special and energy >= self.special_cost and obs["facing"] in DIRS:
+            elif a == LEAP and special and energy >= self.special_cost and obs["facing"] in DIRS:
                 dr, dc = DIRS[obs["facing"]]
                 for _ in range(self.leap_dist):
                     if self._passable((self.pos[0] + dr, self.pos[1] + dc)) or (self.pos[0] + dr, self.pos[1] + dc) not in self.known:
@@ -110,12 +111,15 @@ class _MapMemory:
                             for dr in range(-3, 4) for dc in range(-3, 4)), key=lambda x: (x[1], x[0]))
                 self.pos = (self.pos[0] + best[2], self.pos[1] + best[3])
         v, R = obs["view"], _center(obs)
+        before = len(self.known)
         for i in range(v.shape[0]):
             for j in range(v.shape[1]):
                 cell = (self.pos[0] + i - R, self.pos[1] + j - R)
                 self.known[cell] = WALL if v[i, j] == -1 else int(v[i, j])
                 self.seen_at[cell] = self.t
+        self.new_cells = len(self.known) - before if self.t > 1 else 0
         off = _other_offset(obs)
+        self.just_spotted = off is not None and (self.hider is None or self.t - self.hider[1] > 1)
         if off is not None:
             self.hider = ((self.pos[0] + off[0], self.pos[1] + off[1]), self.t)
 
@@ -237,8 +241,8 @@ class ScriptedSeeker(_Scripted):
             f = obs["facing"]
             ahead = {UP: (dr < 0 and dc == 0, -dr), DOWN: (dr > 0 and dc == 0, dr),
                      LEFT: (dc < 0 and dr == 0, -dc), RIGHT: (dc > 0 and dr == 0, dc)}[f]
-            if ahead[0] and 2 <= ahead[1] <= self.leap_dist and obs["special"] and obs["energy"] >= self.special_cost:
-                return SPECIAL
+            if ahead[0] and 2 <= ahead[1] <= self.leap_dist and obs["can_leap"]:
+                return LEAP
             a = mem.step_to(mem.hider[0])
             if a is None:
                 a = _toward(obs, off, self.rng)
@@ -269,7 +273,7 @@ class ScriptedHider(_Scripted):
         if off is not None:
             dist = abs(off[0]) + abs(off[1])
             if dist >= 2 and obs["can_trap"] and obs["energy"] >= self.special_cost + 1:
-                return SPECIAL
+                return TRAP_ACT
             best, best_d = [], -1
             for a, dr, dc in _options(obs):
                 d = abs(off[0] - dr) + abs(off[1] - dc)

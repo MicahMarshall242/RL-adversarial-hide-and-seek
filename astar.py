@@ -11,7 +11,7 @@ import heapq
 
 import numpy as np
 
-from gridworld import DIRS, EAT, FOOD, HIDER, ICE, SEEKER, SPECIAL, TRAP, WAIT, WALL
+from gridworld import DIRS, EAT, FOOD, HIDER, ICE, SEEKER, TRAP, TRAP_ACT, WAIT, WALL
 
 MOVES = list(DIRS)          # the 4 move actions
 
@@ -123,7 +123,7 @@ class AStarHider(_AStarBase):
         if danger > self.flee_dist:
             return WAIT                                                      # seeker is far: don't waste energy
         if 2 <= danger <= 4 and obs["can_trap"] and me["energy"] >= cfg.special_cost + 1:
-            return SPECIAL
+            return TRAP_ACT
 
         r0, r1 = max(0, pos[0] - self.horizon), min(n, pos[0] + self.horizon + 1)
         c0, c1 = max(0, pos[1] - self.horizon), min(n, pos[1] + self.horizon + 1)
