@@ -4,26 +4,29 @@ Hide & Seek: set hyperparameters in the terminal, then play.
     python play.py             # prompts for the hyperparameters (Enter = keep default)
     python play.py --defaults  # skip the prompts except grid size (always required)
 
-Controls (pygame):  arrows / WASD = move,  SPACE = wait,  E = eat,  T = trap,  L = leap,  F = fog on/off,  F11 = fullscreen/window,  R = new game,  ESC = quit
-Controls (text):    w a s d = move,  (blank) = wait,  e = eat,  t = trap,  l = leap,  f = fog on/off,  q = quit
+Controls (pygame):  arrows / WASD = move,  SPACE = wait,  E = eat,  X = special,  F = fog on/off,  F11 = fullscreen/window,  R = new game,  ESC = quit
+Controls (text):    w a s d = move,  (blank) = wait,  e = eat,  x = special,  f = fog on/off,  q = quit
+
+SPECIAL is one action whose effect depends on your role: the hider places a trap, the seeker leaps.
+Computer opponents can be built-in (astar / random) or any trained model in models/<role>_*.pkl.
 """
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import sys
 import time
 
-from agents import ScriptedSeeker
-from astar import AStarHider
-from seeker_algos import ALGOS, load_seeker, model_path
-from gridworld import (DOWN, EAT, HIDER, LEAP, LEFT, RIGHT, SEEKER, TRAP_ACT, UP, WAIT, GridConfig, HideSeekEnv)
+from agents import MODEL_DIR, SPECIAL_ABILITY
+from agents.training import make_opponent
+from gridworld import (DOWN, EAT, HIDER, LEFT, RIGHT, SEEKER, SPECIAL, UP, WAIT, GridConfig, HideSeekEnv)
 
 
 # --------------------------------------------------------------------------- terminal prompts
 # The only player-set hyperparameters: (key, label, type, lo, hi, default, hint)
 # Everything else (rewards, trap/ice/leap rules, view ranges, ...) stays at the GridConfig defaults.
-MIN_SIZE, MAX_SIZE = 30, 100
+MIN_SIZE, MAX_SIZE = 20, 100
 REQUIRED = object()          # marker: no default, the player must type a value
 
 GROUPS = {
@@ -45,8 +48,8 @@ GROUPS = {
         ("food_respawn", "Food respawn interval (steps)", int, 1, 1000, 25, ""),
     ],
     "Special abilities": [
-        ("special_hider", "Chance the hider has its special abilities (trap + leap) each episode", float, 0, 1, 1.0, "0 = never, 1 = always"),
-        ("special_seeker", "Chance the seeker has its special abilities (trap + leap) each episode", float, 0, 1, 1.0, "0 = never, 1 = always"),
+        ("special_hider", "Chance the hider has its special ability (trap) each episode", float, 0, 1, 1.0, "0 = never, 1 = always"),
+        ("special_seeker", "Chance the seeker has its special ability (leap) each episode", float, 0, 1, 1.0, "0 = never, 1 = always"),
     ],
 }
 
@@ -98,7 +101,7 @@ def choose_role() -> str:
     print("\nChoose how to play:")
     print("  1) Hider   - survive until time runs out")
     print("  2) Seeker  - catch the hider")
-    print("  3) Watch   - scripted agents play each other")
+    print("  3) Watch   - computer agents play each other")
     while True:
         try:
             raw = input("Enter 1, 2 or 3 [1]: ").strip() or "1"
@@ -108,53 +111,48 @@ def choose_role() -> str:
             return {"1": HIDER, "2": SEEKER, "3": "watch"}[raw]
         print("  Please enter 1, 2 or 3.")
 
-# Extra spellings accepted at the seeker prompt (the algorithm keys themselves come from seeker_algos.ALGOS).
-SEEKER_ALIASES = {"qlearn": "qlearning", "ql": "qlearning", "q": "qlearning", "deepq": "dqn", "doubledqn": "ddqn", "double": "ddqn",
-                  "script": "scripted", "default": "scripted"}
+# Built-in computer opponents per role (the first one is the default).
+BUILTIN_OPPONENTS = {HIDER: ["astar", "random"], SEEKER: ["random"]}
 
 
-def choose_seeker() -> str:
-    """Type which computer seeker to use (when you play as the hider, or watch): scripted or any algorithm in ALGOS."""
-    keys = ["scripted", *ALGOS]                                   # scripted, qlearning, dqn, ddqn
-    print("\nComputer seeker:")
-    for i, k in enumerate(keys, 1):
-        trained = k == "scripted" or os.path.exists(model_path(k))
-        print(f"  {i}) {k}" + ("" if trained else f"   [no trained model yet: python train.py {k}]"))
+def trained_models(role: str, directory: str = MODEL_DIR) -> list[str]:
+    """Saved models for `role` (models/<role>_*.pkl)."""
+    return sorted(glob.glob(os.path.join(directory, f"{role}_*.pkl")))
+
+
+def choose_computer(role: str) -> str:
+    """Pick the computer-controlled `role`: a built-in opponent or a trained model. Returns a make_opponent spec."""
+    options = BUILTIN_OPPONENTS[role] + trained_models(role)
+    print(f"\nComputer {role}:")
+    for number, option in enumerate(options, 1):
+        print(f"  {number}) {option}")
+    if len(options) == len(BUILTIN_OPPONENTS[role]):
+        print(f"  (no trained {role} models yet: python -m agents.train agents/{role}s/<file>.py)")
     while True:
         try:
-            raw = input(f"Type a name or number [{keys[0]}]: ").strip().lower() or keys[0]
+            raw = input(f"Type a name, number or model path [{options[0]}]: ").strip() or options[0]
         except EOFError:
-            raw = keys[0]
-        norm = raw.replace(" ", "").replace("-", "").replace("_", "")      # "Q-learning" / "monte carlo" -> qlearning / montecarlo
-        kind = raw if raw in keys else SEEKER_ALIASES.get(norm, norm)
-        if norm.isdigit() and 1 <= int(norm) <= len(keys):
-            kind = keys[int(norm) - 1]
-        if kind not in keys:
-            print(f"  Type one of: {', '.join(keys)}  (or its number)")
-        elif kind != "scripted" and not os.path.exists(model_path(kind)):
-            print(f"  No trained model at {model_path(kind)}. Run: python3 train.py {kind}")
-        else:
-            return kind
-
-
-def make_seeker(algo: str):
-    """Return a seeker that plays using the trained algorithm: 'qlearning', 'dqn' or 'ddqn'."""
-    if algo not in ALGOS:
-        raise ValueError(f"unknown algorithm '{algo}', choose from {list(ALGOS)}")
-    seeker = load_seeker(algo)        # reads models/<algo>.pkl, plays greedily (no random exploring)
-    print(f"Using the {algo} seeker from {model_path(algo)} ({seeker.size_info()})")
-    return seeker
+            raw = options[0]
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return options[int(raw) - 1]
+        if raw.lower() in BUILTIN_OPPONENTS[role]:
+            return raw.lower()
+        if raw.endswith(".pkl") and os.path.exists(raw):
+            return raw
+        print(f"  Type one of the numbers 1-{len(options)}, a built-in name, or the path to a .pkl model.")
 
 
 # --------------------------------------------------------------------------- game helpers
-def make_agents(cfg, env, seed=None, seeker_kind="scripted"):
-    """Computer opponents: the A* hider, and the seeker (scripted, or a trained algorithm loaded from models/)."""
-    if seeker_kind == "scripted":
-        seeker = ScriptedSeeker(seed=None if seed is None else seed + 1, max_energy=cfg.max_energy,
-                                special_cost=cfg.special_cost, leap_dist=cfg.leap_dist)
-    else:
-        seeker = make_seeker(seeker_kind)      # loads models/<seeker_kind>.pkl
-    return AStarHider(env, seed=seed), seeker
+def make_agents(cfg, env, seed=None, hider_kind="astar", seeker_kind="random"):
+    """Computer agents for both roles. A kind is a built-in name (astar / random) or a model path;
+    trained models play greedily (no exploring, no learning)."""
+    seeker_seed = None if seed is None else seed + 1
+    hider = make_opponent(hider_kind, role=HIDER, env=env, seed=seed)
+    seeker = make_opponent(seeker_kind, role=SEEKER, env=env, seed=seeker_seed)
+    for role, kind in ((HIDER, hider_kind), (SEEKER, seeker_kind)):
+        if kind.endswith(".pkl"):
+            print(f"Computer {role}: {kind}")
+    return hider, seeker
 
 
 def result_text(role, info, rewards_total):
@@ -171,36 +169,39 @@ def result_text(role, info, rewards_total):
 
 
 def special_status(role, obs, cfg):
-    """One-line status of the player's two special moves, shown in the caption."""
+    """One-line status of the player's SPECIAL action (trap for the hider, leap for the seeker)."""
     if role == "watch":
         return ""
     o = obs[role]
+    ability = SPECIAL_ABILITY[role]
     if not o["special"]:
-        return "T trap / L leap: no abilities this episode"
+        return f"X {ability}: no ability this episode"
     if o["energy"] < cfg.special_cost:
-        return f"T trap / L leap: need {cfg.special_cost} energy"
-    trap = "READY" if o["can_trap"] else "not on this cell"
-    return f"T trap: {trap}   L leap: READY   (each costs {cfg.special_cost})"
+        return f"X {ability}: need {cfg.special_cost} energy"
+    if ability == "trap" and not o["can_trap"]:
+        return "X trap: not on this cell"
+    return f"X {ability}: READY (costs {cfg.special_cost})"
 
 
 def caption_for(role, cfg, obs=None):
     if role == "watch":
         return "Watching the computer agents.  F = cycle view (full / hider / seeker),  ESC = quit"
-    keys = f"{role.capitalize()}: arrows/WASD move, SPACE wait, E eat, T trap, L leap, F fog"
+    keys = f"{role.capitalize()}: arrows/WASD move, SPACE wait, E eat, X {SPECIAL_ABILITY[role]}, F fog"
     status = special_status(role, obs, cfg) if obs else ""
     return keys + ("   |   " + status if status else "")
 
 
 # --------------------------------------------------------------------------- pygame game
-def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, step_delay: float = 0.15, seeker_kind: str = "scripted"):
+def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, step_delay: float = 0.15,
+               hider_kind: str = "astar", seeker_kind: str = "random"):
     import pygame
     env = HideSeekEnv(cfg, render_mode="human")
     env.show_both_energy = (role == "watch")
     env.auto_render = False                  # this loop draws every frame itself (with fog / caption)
-    hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed, seeker_kind)
+    hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed, hider_kind, seeker_kind)
     keymap = {pygame.K_LEFT: LEFT, pygame.K_a: LEFT, pygame.K_RIGHT: RIGHT, pygame.K_d: RIGHT,
               pygame.K_UP: UP, pygame.K_w: UP, pygame.K_DOWN: DOWN, pygame.K_s: DOWN,
-              pygame.K_SPACE: WAIT, pygame.K_e: EAT, pygame.K_t: TRAP_ACT, pygame.K_l: LEAP}
+              pygame.K_SPACE: WAIT, pygame.K_e: EAT, pygame.K_x: SPECIAL}
     get_events = event_source or pygame.event.get
     clock, running = None, True
     results = []
@@ -235,12 +236,12 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
                 acts = None
                 if role == "watch":
                     if time.time() - last_step >= step_delay:
-                        acts = {HIDER: hider_ai.act(obs[HIDER]), SEEKER: seeker_ai.act(obs[SEEKER])}
+                        acts = {HIDER: hider_ai.choose_action(obs[HIDER]), SEEKER: seeker_ai.choose_action(obs[SEEKER])}
                         last_step = time.time()
                 elif human_action is not None:
                     acts = {role: human_action}
                     other = SEEKER if role == HIDER else HIDER
-                    acts[other] = (seeker_ai if other == SEEKER else hider_ai).act(obs[other])
+                    acts[other] = (seeker_ai if other == SEEKER else hider_ai).choose_action(obs[other])
                 if acts:
                     obs, rew, term, trunc, info = env.step(acts)
                     flash = info[role]["note"] if role != "watch" else ""
@@ -258,10 +259,10 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
 
 
 # --------------------------------------------------------------------------- text game (no pygame needed)
-def run_text(cfg: GridConfig, role: str, inputs=None, seeker_kind: str = "scripted"):
+def run_text(cfg: GridConfig, role: str, inputs=None, hider_kind: str = "astar", seeker_kind: str = "random"):
     env = HideSeekEnv(cfg, render_mode="ansi")
-    hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed, seeker_kind)
-    keymap = {"w": UP, "a": LEFT, "s": DOWN, "d": RIGHT, "": WAIT, "e": EAT, "t": TRAP_ACT, "l": LEAP}
+    hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed, hider_kind, seeker_kind)
+    keymap = {"w": UP, "a": LEFT, "s": DOWN, "d": RIGHT, "": WAIT, "e": EAT, "x": SPECIAL}
     results, read = [], inputs.__next__ if inputs else (lambda: input("move> ").strip().lower())
     fog_on = False
     while True:
@@ -272,7 +273,7 @@ def run_text(cfg: GridConfig, role: str, inputs=None, seeker_kind: str = "script
         while env.agents:
             print(f"\nt={env.t}/{cfg.max_steps}\n" + env.render_ascii(fog_for=role if (fog_on and role != "watch") else None))
             if role == "watch":
-                acts = {HIDER: hider_ai.act(obs[HIDER]), SEEKER: seeker_ai.act(obs[SEEKER])}
+                acts = {HIDER: hider_ai.choose_action(obs[HIDER]), SEEKER: seeker_ai.choose_action(obs[SEEKER])}
                 time.sleep(0.05)
             else:
                 try:
@@ -285,10 +286,10 @@ def run_text(cfg: GridConfig, role: str, inputs=None, seeker_kind: str = "script
                     fog_on = not fog_on
                     continue
                 if key not in keymap:
-                    print("  Use w a s d, e, t (trap), l (leap), f (fog), Enter (wait), or q.")
+                    print(f"  Use w a s d, e, x ({SPECIAL_ABILITY[role]}), f (fog), Enter (wait), or q.")
                     continue
                 other = SEEKER if role == HIDER else HIDER
-                acts = {role: keymap[key], other: (seeker_ai if other == SEEKER else hider_ai).act(obs[other])}
+                acts = {role: keymap[key], other: (seeker_ai if other == SEEKER else hider_ai).choose_action(obs[other])}
             obs, rew, term, trunc, info = env.step(acts)
             if role != "watch" and info[role]["note"]:
                 print("  " + info[role]["note"])
@@ -316,7 +317,9 @@ def main():
     try:
         cfg = collect_config(args.defaults)
         role = choose_role()
-        seeker_kind = "scripted" if role == SEEKER else choose_seeker()
+        # The computer controls every role the player doesn't (both roles when watching).
+        hider_kind = choose_computer(HIDER) if role != HIDER else BUILTIN_OPPONENTS[HIDER][0]
+        seeker_kind = choose_computer(SEEKER) if role != SEEKER else BUILTIN_OPPONENTS[SEEKER][0]
     except KeyboardInterrupt:
         print("\nBye.")
         return
@@ -329,7 +332,7 @@ def main():
             print("\npygame is not installed, so playing in the terminal instead. (pip install pygame for the window.)")
             use_text = True
     try:
-        (run_text if use_text else run_pygame)(cfg, role, seeker_kind=seeker_kind)
+        (run_text if use_text else run_pygame)(cfg, role, hider_kind=hider_kind, seeker_kind=seeker_kind)
     except KeyboardInterrupt:
         print("\nBye.")
 

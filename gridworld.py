@@ -26,7 +26,6 @@ Actions    : LEFT, RIGHT, UP, DOWN, WAIT, EAT, SPECIAL
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -554,7 +553,8 @@ class HideSeekEnv:
                 int(obs["can_trap"]))
 
     def _build_info(self, name: str) -> dict:
-        """Full state exposed for scripted (A*) opponents / debugging only — not for learning agents."""
+        """Per-agent info returned by step(): feedback note and true positions/energy (for display and debugging;
+        learning agents should only use their observation)."""
         agent_state = self.state[name]
         return {"pos": agent_state["pos"], "energy": agent_state["energy"],
                 "other_pos": self.state[self._opponent_of(name)]["pos"],

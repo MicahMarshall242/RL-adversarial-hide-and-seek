@@ -4,7 +4,7 @@
 
 ## Setup
 
-    pip install -r requirements.txt     # numpy, pygame
+    pip install -r requirments.txt     # numpy, pygame
 
 
 ## Play
@@ -28,7 +28,7 @@ The bottom caption shows the status of your special move (ready, no ability this
 
 | Prompt | Meaning | Default |
 |---|---|---|
-| Grid size n | n x n world. **Required, 30-100** (the visuals need a big world) | none |
+| Grid size n | n x n world. **Required, 20-100** (the visuals need a big world) | none |
 | Energy limit | max energy | 10 |
 | Energy interval | active steps until 1 energy is lost | 20 |
 | Wall density / glob size | fraction of walls / 0 = scattered, 1 = big blobs | 0.15 / 0.5 |
@@ -73,8 +73,22 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 | `gridworld.py` | the environment: `HideSeekEnv`, `GridConfig` |
 | `visuals.py` | pygame renderer (grass world, walls/ice, food, H / S tokens, fog) |
 | `play.py` | terminal prompts + playable game; `make_agents` chooses the computer opponents |
-| `agents.py` | `RandomAgent`, `ScriptedSeeker` (explores with its own remembered map), `ScriptedHider` |
-| `astar.py` | `AStarHider`: oracle hider that reads the full map and flees from the seeker |
+| `agents/AgentBase.py` | `AgentBase`: the methods every agent has, observation/action helpers; `save` / `load` / `load_agent` |
+| `agents/AgentData.py` | `AgentData`: the fixed format an agent is saved in (common settings, hyperparameters, other data) |
+| `agents/BaselineAgents.py` | `RandomAgent` (either role) and `AStarHider` (hider that plans with A* on the full map) |
+| `agents/training.py`, `agents/train.py` | training / evaluation loop and its command line |
+| `agents/hiders/`, `agents/seekers/` | one file per algorithm, per role |
+
+## Adding and training an agent
+
+Each algorithm is one new file in `agents/hiders/` or `agents/seekers/` (template in that folder's `__init__.py`):
+subclass `AgentBase`, set `algo` and `role`, pass hyperparameters to `super().__init__`, and implement `choose_action` (plus `observe` / `end_episode` for learning). No other file needs editing.
+
+    python -m agents.train agents/seekers/dqn_seeker.py --opponent astar --param gamma=0.95
+        # saves models/seeker_dqn.pkl, models/seeker_dqn_best.pkl, models/seeker_dqn_history.json
+    python -m agents.train agents/hiders/qlearning_hider.py --opponent models/seeker_dqn.pkl
+    python -m agents.train --resume models/seeker_dqn.pkl --episodes 2000
+    python play.py                       # trained models appear in the opponent menu
 
 ## Environment API
 
@@ -82,7 +96,7 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
     env = HideSeekEnv(GridConfig(size=30, seed=0))
     obs, infos = env.reset()
     while env.agents:                                   # becomes [] when the episode ends
-        actions = {"hider": hider.act(obs["hider"]), "seeker": seeker.act(obs["seeker"])}
+        actions = {"hider": hider.choose_action(obs["hider"]), "seeker": seeker.choose_action(obs["seeker"])}
         obs, rewards, terminations, truncations, infos = env.step(actions)
 
 - Actions: `LEFT=0, RIGHT=1, UP=2, DOWN=3, WAIT=4, EAT=5, SPECIAL=6`
@@ -90,5 +104,5 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
   `stalled`, `facing`, `special` (has the ability), `can_trap`.
 - `HideSeekEnv.obs_key(obs)` turns an observation into a hashable tuple for Q-tables / MC returns.
   The full 7x7 window is a very large state space, so train on small grids or compress the state.
-- `infos[agent]` has `outcome`, `caught`, `hider_lost`, `note` (feedback text), and the true positions (for oracle agents/debugging only).
+- `infos[agent]` has `outcome`, `caught`, `hider_lost`, `note` (feedback text), and the true positions (for display/debugging; learning agents use only their observation).
 - `env.render()` draws with pygame (`render_mode="human"` or `"rgb_array"`); `env.render_ascii()` prints a text map.
