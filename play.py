@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 # --------------------------------------------------------------------------- terminal prompts
 # The only player-set hyperparameters: (key, label, type, lo, hi, default, hint)
 # Everything else (rewards, trap/ice/leap rules, view ranges, ...) stays at the GridConfig defaults.
-MIN_SIZE, MAX_SIZE = 20, 100
+MIN_SIZE, MAX_SIZE = 12, 100
 
 
 class _Required:

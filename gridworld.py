@@ -106,7 +106,7 @@ StepResult = tuple[dict[str, Observation], dict[str, float], dict[str, bool], di
 @dataclass
 class GridConfig:
     # --- map layout ---
-    size: int = 20                  # grid is size x size cells
+    size: int = 12                  # grid is size x size cells
     wall_density: float = 0.15      # fraction of all cells that are walls (0..1)
     wall_glob: float = 0.5          # 0 = scattered single cells, 1 = a few big blobs
     ice_density: float = 0.10       # fraction of all cells that are ice
@@ -132,7 +132,7 @@ class GridConfig:
     view_range: dict[str, int] = field(default_factory=lambda: {HIDER: 3, SEEKER: 3})  # Chebyshev radius of each agent's view
 
     # --- episode ---
-    max_steps: int = 1000
+    max_steps: int = 100
     min_spawn_dist: int | None = None  # min Manhattan distance between agents at reset (None -> size // 2)
 
     # --- rewards ---
