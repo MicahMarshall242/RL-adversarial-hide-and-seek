@@ -14,45 +14,50 @@ import math
 import os
 
 import numpy as np
+import numpy.typing as npt
 import pygame
 
-from gridworld import DIRS, FOOD, HIDER, ICE, SEEKER, TRAP, WALL
+from gridworld import DIRS, FOOD, HIDER, ICE, SEEKER, TRAP, WALL, Cell, HideSeekEnv
 
-WALL_COL = dict(fill=(112, 118, 130), edge=(50, 54, 64), hi=(152, 158, 170), lo=(88, 92, 104))
-ICE_COL = dict(fill=(172, 226, 247), edge=(96, 158, 200), hi=(238, 250, 255), lo=(140, 200, 230))
-AGENT_COL = {HIDER: ((64, 124, 232), (24, 56, 130)), SEEKER: ((228, 64, 64), (120, 24, 24))}
-FOG = (12, 14, 18)
-HUD_BG = (28, 32, 38)
+Color = tuple[int, int, int]
+Palette = dict[str, Color]                 # keys: fill, edge, hi, lo
+
+WALL_COL: Palette = dict(fill=(112, 118, 130), edge=(50, 54, 64), hi=(152, 158, 170), lo=(88, 92, 104))
+ICE_COL: Palette = dict(fill=(172, 226, 247), edge=(96, 158, 200), hi=(238, 250, 255), lo=(140, 200, 230))
+AGENT_COL: dict[str, tuple[Color, Color]] = {HIDER: ((64, 124, 232), (24, 56, 130)), SEEKER: ((228, 64, 64), (120, 24, 24))}
+FOG: Color = (12, 14, 18)
+HUD_BG: Color = (28, 32, 38)
 
 
 class Renderer:
-    def __init__(self, env, mode: str):
+    def __init__(self, env: HideSeekEnv, mode: str) -> None:
         if mode == "rgb_array":
             os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
         pygame.init()
-        self.mode = mode
-        self.n = env.cfg.size
-        self.cell = max(8, min(28, 900 // self.n))
-        self.world_px = self.n * self.cell
-        self.bar = 64
-        self.W = max(self.world_px, 460)
-        self.ox = (self.W - self.world_px) // 2
+        self.mode: str = mode
+        self.n: int = env.cfg.size
+        self.cell: int = max(8, min(28, 900 // self.n))
+        self.world_px: int = self.n * self.cell
+        self.bar: int = 64
+        self.W: int = max(self.world_px, 460)
+        self.ox: int = (self.W - self.world_px) // 2
         size = (self.W, self.world_px + self.bar)
+        self.screen: pygame.Surface
         if mode == "human":
             # SCALED stretches the fixed-size picture to fit the screen (keeps aspect ratio), so fullscreen just works
             self.screen = pygame.display.set_mode(size, pygame.FULLSCREEN | pygame.SCALED)
             pygame.display.set_caption("Hide & Seek")
         else:
             self.screen = pygame.Surface(size)
-        self.font = pygame.font.Font(None, 24)
-        self.font_small = pygame.font.Font(None, 21)
-        self.letter_font = pygame.font.Font(None, max(14, int(self.cell * 1.1)))
+        self.font: pygame.font.Font = pygame.font.Font(None, 24)
+        self.font_small: pygame.font.Font = pygame.font.Font(None, 21)
+        self.letter_font: pygame.font.Font = pygame.font.Font(None, max(14, int(self.cell * 1.1)))
         self._make_sprites()
-        self._map_id = None
-        self._static = None
+        self._map_id: int | None = None
+        self._static: pygame.Surface | None = None
 
     # ------------------------------------------------------------------ sprites
-    def _make_sprites(self):
+    def _make_sprites(self) -> None:
         S = 128
         # chicken drumstick, drawn pointing right then rotated so the bone points down-left
         d = pygame.Surface((S, S), pygame.SRCALPHA)
@@ -70,7 +75,7 @@ class Renderer:
         d = pygame.transform.rotate(d, 225)
         d = d.subsurface(d.get_bounding_rect()).copy()
         scale = self.cell * 1.1 / max(d.get_size())
-        self.food = pygame.transform.smoothscale(d, (max(4, int(d.get_width() * scale)), max(4, int(d.get_height() * scale))))
+        self.food: pygame.Surface = pygame.transform.smoothscale(d, (max(4, int(d.get_width() * scale)), max(4, int(d.get_height() * scale))))
 
         # jaw trap
         t = pygame.Surface((S, S), pygame.SRCALPHA)
@@ -86,21 +91,21 @@ class Renderer:
             pygame.draw.polygon(t, (110, 110, 124), (p1, p2, tip), 3)
         pygame.draw.circle(t, (150, 40, 30), c, 9)
         tsz = max(6, int(self.cell * 0.92))
-        self.trap = pygame.transform.smoothscale(t, (tsz, tsz))
+        self.trap: pygame.Surface = pygame.transform.smoothscale(t, (tsz, tsz))
 
-        self.letters = {}
+        self.letters: dict[str, pygame.Surface] = {}
         for name, ch in ((HIDER, "H"), (SEEKER, "S")):
             self.letters[name] = self.letter_font.render(ch, True, (255, 255, 255))
 
     # ------------------------------------------------------------------ static terrain
     @staticmethod
-    def _noise(rng, k, size, c0, c1):
+    def _noise(rng: np.random.Generator, k: int, size: int, c0: Color, c1: Color) -> pygame.Surface:
         t = rng.random((k, k, 1))
         arr = (np.array(c0) * (1 - t) + np.array(c1) * t).astype(np.uint8)
         return pygame.transform.smoothscale(pygame.surfarray.make_surface(arr), (size, size))
 
-    def _build_static(self, env):
-        n, cell, px = self.n, self.cell, self.world_px
+    def _build_static(self, env: HideSeekEnv) -> None:
+        n, px = self.n, self.world_px
         rng = np.random.default_rng(env.map_id * 7919 + 13)
         # grass: blend two noise layers in numpy, so no alpha surfaces are needed
         a = pygame.surfarray.array3d(self._noise(rng, max(3, n // 6), px, (70, 150, 62), (106, 178, 86))).astype(np.float32)
@@ -108,11 +113,11 @@ class Renderer:
         surf = pygame.surfarray.make_surface((a * 0.57 + b * 0.43).astype(np.uint8))
         self._tufts(surf, rng)
         base = env.base_grid
-        self._blobs(surf, rng, [tuple(x) for x in np.argwhere(base == ICE)], ICE_COL, sparkle=True)
-        self._blobs(surf, rng, [tuple(x) for x in np.argwhere(base == WALL)], WALL_COL, sparkle=False)
+        self._blobs(surf, rng, [(int(x[0]), int(x[1])) for x in np.argwhere(base == ICE)], ICE_COL, sparkle=True)
+        self._blobs(surf, rng, [(int(x[0]), int(x[1])) for x in np.argwhere(base == WALL)], WALL_COL, sparkle=False)
         self._static, self._map_id = surf, env.map_id
 
-    def _tufts(self, surf, rng):
+    def _tufts(self, surf: pygame.Surface, rng: np.random.Generator) -> None:
         cell, px, n = self.cell, self.world_px, self.n
         for _ in range(int(n * n * 1.6)):
             x, y = rng.uniform(0, px), rng.uniform(0, px)
@@ -125,17 +130,18 @@ class Renderer:
             x, y = rng.uniform(2, px - 2), rng.uniform(2, px - 2)
             pygame.draw.circle(surf, flowers[int(rng.integers(len(flowers)))], (x, y), max(1, cell // 9))
 
-    def _blobs(self, surf, rng, cells, pal, sparkle):
+    def _blobs(self, surf: pygame.Surface, rng: np.random.Generator, cells: list[Cell], pal: Palette,
+               sparkle: bool) -> None:
         if not cells:
             return
         cell = self.cell
-        info = {}
+        info: dict[Cell, tuple[float, float, float]] = {}     # cell -> (centre x, centre y, radius)
         for (r, c) in cells:
             info[(r, c)] = ((c + 0.5 + rng.uniform(-0.1, 0.1)) * cell, (r + 0.5 + rng.uniform(-0.1, 0.1)) * cell,
                             cell * rng.uniform(0.62, 0.8))
         ow = max(2, cell // 9)
 
-        def shapes(target, grow, color, dx=0.0, dy=0.0):
+        def shapes(target: pygame.Surface, grow: float, color: Color, dx: float = 0.0, dy: float = 0.0) -> None:
             for (r, c), (cx, cy, rad) in info.items():
                 pygame.draw.circle(target, color, (cx + dx, cy + dy), rad + grow)
                 for nb in ((r, c + 1), (r + 1, c)):
@@ -160,9 +166,11 @@ class Renderer:
                 pygame.draw.line(surf, (255, 255, 255), (cx, cy - s), (cx, cy + s), 1)
 
     # ------------------------------------------------------------------ frame
-    def draw(self, env, fog_for=None, caption=None):
+    def draw(self, env: HideSeekEnv, fog_for: str | None = None,
+             caption: str | None = None) -> npt.NDArray[np.uint8] | None:
         if self._map_id != env.map_id:
             self._build_static(env)
+        assert self._static is not None            # built above for this map
         cell, n = self.cell, self.n
         world = self._static.copy()
 
@@ -197,9 +205,10 @@ class Renderer:
         if self.mode == "human":
             pygame.display.flip()
             return None
-        return np.transpose(pygame.surfarray.array3d(self.screen), (1, 0, 2))
+        frame: npt.NDArray[np.uint8] = np.transpose(pygame.surfarray.array3d(self.screen), (1, 0, 2))
+        return frame
 
-    def _agent(self, world, name, r, c, facing, stalled):
+    def _agent(self, world: pygame.Surface, name: str, r: int, c: int, facing: int, stalled: bool) -> None:
         cell = self.cell
         cx, cy, rad = (c + 0.5) * cell, (r + 0.5) * cell, cell * 0.44
         fill, edge = AGENT_COL[name]
@@ -219,7 +228,7 @@ class Renderer:
         if stalled:
             pygame.draw.circle(world, (255, 212, 60), (cx, cy), rad + 4, 3)
 
-    def _energy_bar(self, x, y, w, label, value, maxv):
+    def _energy_bar(self, x: int, y: int, w: int, label: str, value: int, maxv: int) -> None:
         self.screen.blit(self.font_small.render(f"{label}  {value}/{maxv}", True, (230, 232, 236)), (x, y))
         by, bh = y + 18, 12
         pygame.draw.rect(self.screen, (60, 66, 74), (x, by, w, bh), border_radius=3)
@@ -232,11 +241,11 @@ class Renderer:
                 xx = x + w * i / maxv
                 pygame.draw.line(self.screen, (40, 44, 50), (xx, by), (xx, by + bh - 1), 1)
 
-    def _hud(self, env, fog_for, caption):
+    def _hud(self, env: HideSeekEnv, fog_for: str | None, caption: str | None) -> None:
         y0 = self.world_px + 6
         maxe = env.cfg.max_energy
         bw = 150
-        if fog_for and not getattr(env, "show_both_energy", False):
+        if fog_for and not env.show_both_energy:
             self._energy_bar(12, y0, bw, "Your energy", env.state[fog_for]["energy"], maxe)
         else:
             self._energy_bar(12, y0, bw, "Hider energy", env.state[HIDER]["energy"], maxe)
@@ -246,5 +255,5 @@ class Renderer:
         if caption:
             self.screen.blit(self.font_small.render(caption, True, (190, 196, 204)), (12, y0 + 40))
 
-    def close(self):
+    def close(self) -> None:
         pygame.quit()

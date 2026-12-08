@@ -17,19 +17,34 @@ import glob
 import os
 import sys
 import time
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any
 
-from agents import MODEL_DIR, SPECIAL_ABILITY
+from agents import MODEL_DIR, SPECIAL_ABILITY, AgentBase
 from training import make_opponent
-from gridworld import (DOWN, EAT, HIDER, LEFT, RIGHT, SEEKER, SPECIAL, UP, WAIT, GridConfig, HideSeekEnv)
+from gridworld import (DOWN, EAT, HIDER, LEFT, RIGHT, SEEKER, SPECIAL, UP, WAIT, GridConfig, HideSeekEnv,
+                       Observation, StepInfo)
+
+if TYPE_CHECKING:
+    import pygame
 
 
 # --------------------------------------------------------------------------- terminal prompts
 # The only player-set hyperparameters: (key, label, type, lo, hi, default, hint)
 # Everything else (rewards, trap/ice/leap rules, view ranges, ...) stays at the GridConfig defaults.
 MIN_SIZE, MAX_SIZE = 20, 100
-REQUIRED = object()          # marker: no default, the player must type a value
 
-GROUPS = {
+
+class _Required:
+    """Marker type for a prompt with no default: the player must type a value."""
+
+
+REQUIRED = _Required()
+
+PromptValue = int | float
+PromptSpec = tuple[str, str, type[int] | type[float], float, float, PromptValue | _Required, str]
+
+GROUPS: dict[str, list[PromptSpec]] = {
     "Grid": [
         ("size", "Grid size n (n x n), REQUIRED", int, MIN_SIZE, MAX_SIZE, REQUIRED, f"{MIN_SIZE}-{MAX_SIZE}; needs a big world to look right, e.g. 40"),
     ],
@@ -54,25 +69,25 @@ GROUPS = {
 }
 
 
-def ask(key, label, typ, lo, hi, default, hint):
+def ask(key: str, label: str, typ: type[int] | type[float], lo: float, hi: float,
+        default: PromptValue | _Required, hint: str) -> PromptValue:
     """Prompt until valid. Enter keeps the default. Non-interactive input falls back to the default."""
-    required = default is REQUIRED
-    shown = "auto" if default is None else default
-    prompt = f"  {label}" + ("" if required else f" [{shown}]") + (f"  ({hint})" if hint else "") + ": "
+    required = isinstance(default, _Required)
+    prompt = f"  {label}" + ("" if required else f" [{default}]") + (f"  ({hint})" if hint else "") + ": "
     while True:
         try:
             raw = input(prompt).strip()
         except EOFError:
-            if required:
+            if isinstance(default, _Required):
                 sys.exit(f"\n{label.split(',')[0]} has no default: type a number between {lo} and {hi}.")
             return default
         if raw == "":
-            if required:
+            if isinstance(default, _Required):
                 print(f"    Required: enter a number between {lo} and {hi}.")
                 continue
             return default
         try:
-            val = typ(raw)
+            val: PromptValue = typ(raw)
         except ValueError:
             print(f"    Enter a {'whole number' if typ is int else 'number'}.")
             continue
@@ -83,7 +98,8 @@ def ask(key, label, typ, lo, hi, default, hint):
 
 
 def collect_config(use_defaults: bool) -> GridConfig:
-    vals = {x[0]: x[5] for items in GROUPS.values() for x in items}
+    # Any: the values are checked by ask() and their types are only known per key, so GridConfig checks them.
+    vals: dict[str, Any] = {x[0]: x[5] for items in GROUPS.values() for x in items}
     if use_defaults:
         print("\nGrid size has no default (the world must be large):")
         vals["size"] = ask(*GROUPS["Grid"][0])
@@ -112,7 +128,7 @@ def choose_role() -> str:
         print("  Please enter 1, 2 or 3.")
 
 # Built-in computer opponents per role (the first one is the default).
-BUILTIN_OPPONENTS = {HIDER: ["astar", "random"], SEEKER: ["random"]}
+BUILTIN_OPPONENTS: dict[str, list[str]] = {HIDER: ["astar", "random"], SEEKER: ["random"]}
 
 
 def trained_models(role: str, directory: str = MODEL_DIR) -> list[str]:
@@ -143,7 +159,8 @@ def choose_computer(role: str) -> str:
 
 
 # --------------------------------------------------------------------------- game helpers
-def make_agents(cfg, env, seed=None, hider_kind="astar", seeker_kind="random"):
+def make_agents(cfg: GridConfig, env: HideSeekEnv, seed: int | None = None, hider_kind: str = "astar",
+                seeker_kind: str = "random") -> tuple[AgentBase, AgentBase]:
     """Computer agents for both roles. A kind is a built-in name (astar / random) or a model path;
     trained models play greedily (no exploring, no learning)."""
     seeker_seed = None if seed is None else seed + 1
@@ -155,7 +172,7 @@ def make_agents(cfg, env, seed=None, hider_kind="astar", seeker_kind="random"):
     return hider, seeker
 
 
-def result_text(role, info, rewards_total):
+def result_text(role: str, info: dict[str, StepInfo], rewards_total: dict[str, float]) -> str:
     outcome = info[HIDER]["outcome"]
     lost = info[HIDER]["hider_lost"]                     # hider caught or starved
     what = {"caught": "Seeker caught the hider.", "hider_starved": "Hider ran out of energy.",
@@ -168,7 +185,7 @@ def result_text(role, info, rewards_total):
     return f"{won}  Return: " + ", ".join(f"{k} {v:+.2f}" for k, v in rewards_total.items())
 
 
-def special_status(role, obs, cfg):
+def special_status(role: str, obs: dict[str, Observation], cfg: GridConfig) -> str:
     """One-line status of the player's SPECIAL action (trap for the hider, leap for the seeker)."""
     if role == "watch":
         return ""
@@ -183,7 +200,7 @@ def special_status(role, obs, cfg):
     return f"X {ability}: READY (costs {cfg.special_cost})"
 
 
-def caption_for(role, cfg, obs=None):
+def caption_for(role: str, cfg: GridConfig, obs: dict[str, Observation] | None = None) -> str:
     if role == "watch":
         return "Watching the computer agents.  F = cycle view (full / hider / seeker),  ESC = quit"
     keys = f"{role.capitalize()}: arrows/WASD move, SPACE wait, E eat, X {SPECIAL_ABILITY[role]}, F fog"
@@ -192,30 +209,32 @@ def caption_for(role, cfg, obs=None):
 
 
 # --------------------------------------------------------------------------- pygame game
-def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, step_delay: float = 0.15,
-               hider_kind: str = "astar", seeker_kind: str = "random"):
+def run_pygame(cfg: GridConfig, role: str, fps: int = 30,
+               event_source: Callable[[], Iterable[pygame.event.Event]] | None = None, step_delay: float = 0.15,
+               hider_kind: str = "astar", seeker_kind: str = "random") -> list[str]:
     import pygame
     env = HideSeekEnv(cfg, render_mode="human")
     env.show_both_energy = (role == "watch")
     env.auto_render = False                  # this loop draws every frame itself (with fog / caption)
     hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed, hider_kind, seeker_kind)
-    keymap = {pygame.K_LEFT: LEFT, pygame.K_a: LEFT, pygame.K_RIGHT: RIGHT, pygame.K_d: RIGHT,
+    keymap: dict[int, int] = {pygame.K_LEFT: LEFT, pygame.K_a: LEFT, pygame.K_RIGHT: RIGHT, pygame.K_d: RIGHT,
               pygame.K_UP: UP, pygame.K_w: UP, pygame.K_DOWN: DOWN, pygame.K_s: DOWN,
               pygame.K_SPACE: WAIT, pygame.K_e: EAT, pygame.K_x: SPECIAL}
     get_events = event_source or pygame.event.get
-    clock, running = None, True
-    results = []
-    fog_view = None                      # full map by default; F limits the view (your agent's, or cycles in watch mode)
+    running = True
+    results: list[str] = []
+    fog_view: str | None = None          # full map by default; F limits the view (your agent's, or cycles in watch mode)
 
     while running:
         obs, _ = env.reset()
         hider_ai.reset(); seeker_ai.reset()
         totals = {HIDER: 0.0, SEEKER: 0.0}
-        info, over, last_step, flash = None, False, 0.0, ""
+        over: bool | None = False        # None = the player asked for a new game
+        last_step, flash = 0.0, ""
         env.render(fog_for=fog_view, caption=caption_for(role, cfg, obs))
         clock = pygame.time.Clock()
         while running:
-            human_action = None
+            human_action: int | None = None
             for ev in get_events():
                 if ev.type == pygame.QUIT or (ev.type == pygame.KEYDOWN and ev.key in (pygame.K_ESCAPE, pygame.K_q)):
                     running = False
@@ -233,7 +252,7 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
             if not running or over is None:
                 break
             if not over:
-                acts = None
+                acts: dict[str, int] | None = None
                 if role == "watch":
                     if time.time() - last_step >= step_delay:
                         acts = {HIDER: hider_ai.choose_action(obs[HIDER]), SEEKER: seeker_ai.choose_action(obs[SEEKER])}
@@ -259,16 +278,19 @@ def run_pygame(cfg: GridConfig, role: str, fps: int = 30, event_source=None, ste
 
 
 # --------------------------------------------------------------------------- text game (no pygame needed)
-def run_text(cfg: GridConfig, role: str, inputs=None, hider_kind: str = "astar", seeker_kind: str = "random"):
+def run_text(cfg: GridConfig, role: str, inputs: Iterator[str] | None = None, hider_kind: str = "astar",
+             seeker_kind: str = "random") -> list[str]:
     env = HideSeekEnv(cfg, render_mode="ansi")
     hider_ai, seeker_ai = make_agents(cfg, env, cfg.seed, hider_kind, seeker_kind)
-    keymap = {"w": UP, "a": LEFT, "s": DOWN, "d": RIGHT, "": WAIT, "e": EAT, "x": SPECIAL}
-    results, read = [], inputs.__next__ if inputs else (lambda: input("move> ").strip().lower())
+    keymap: dict[str, int] = {"w": UP, "a": LEFT, "s": DOWN, "d": RIGHT, "": WAIT, "e": EAT, "x": SPECIAL}
+    results: list[str] = []
+    read: Callable[[], str] = inputs.__next__ if inputs else (lambda: input("move> ").strip().lower())
     fog_on = False
     while True:
         obs, _ = env.reset()
         hider_ai.reset(); seeker_ai.reset()
-        totals, info = {HIDER: 0.0, SEEKER: 0.0}, None
+        totals = {HIDER: 0.0, SEEKER: 0.0}
+        info: dict[str, StepInfo] = {}
         print(f"\nNew game. {caption_for(role, cfg).replace('arrows/WASD', 'WASD')}")
         while env.agents:
             print(f"\nt={env.t}/{cfg.max_steps}\n" + env.render_ascii(fog_for=role if (fog_on and role != "watch") else None))
@@ -307,7 +329,7 @@ def run_text(cfg: GridConfig, role: str, inputs=None, hider_kind: str = "astar",
 
 
 # --------------------------------------------------------------------------- main
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description="Hide & Seek gridworld")
     ap.add_argument("--defaults", action="store_true", help="skip the hyperparameter prompts")
     ap.add_argument("--text", action="store_true", help="play in the terminal (no pygame needed)")
@@ -332,7 +354,10 @@ def main():
             print("\npygame is not installed, so playing in the terminal instead. (pip install pygame for the window.)")
             use_text = True
     try:
-        (run_text if use_text else run_pygame)(cfg, role, hider_kind=hider_kind, seeker_kind=seeker_kind)
+        if use_text:
+            run_text(cfg, role, hider_kind=hider_kind, seeker_kind=seeker_kind)
+        else:
+            run_pygame(cfg, role, hider_kind=hider_kind, seeker_kind=seeker_kind)
     except KeyboardInterrupt:
         print("\nBye.")
 

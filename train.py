@@ -20,15 +20,18 @@ import dataclasses
 import importlib
 import inspect
 import os
+from typing import Any
 
 from agents.AgentBase import AgentBase, load_agent
 from training import OPPONENT_KINDS, make_opponent, train
 from gridworld import SEEKER, GridConfig, HideSeekEnv
 
 
-def parse_assignments(pairs: list[str]) -> dict:
-    """["gamma=0.9", "hidden=128", "name=abc"] -> {"gamma": 0.9, "hidden": 128, "name": "abc"}."""
-    parsed = {}
+def parse_assignments(pairs: list[str]) -> dict[str, Any]:
+    """["gamma=0.9", "hidden=128", "name=abc"] -> {"gamma": 0.9, "hidden": 128, "name": "abc"}.
+    The values are typed as Any on purpose: they come from the command line, so their types are only
+    known once the agent's (or GridConfig's) constructor receives them."""
+    parsed: dict[str, Any] = {}
     for pair in pairs:
         key, separator, raw_value = pair.partition("=")
         if not separator or not key:
@@ -40,12 +43,13 @@ def parse_assignments(pairs: list[str]) -> dict:
     return parsed
 
 
-def agent_class_from_file(path: str) -> type:
+def agent_class_from_file(path: str) -> type[AgentBase]:
     """Import agents/hiders/x.py as agents.hiders.x and return the AgentBase subclass defined in it."""
     module_name = os.path.splitext(os.path.normpath(path))[0].replace(os.sep, ".")
     module = importlib.import_module(module_name)
     classes = [cls for _, cls in inspect.getmembers(module, inspect.isclass)
-               if issubclass(cls, AgentBase) and cls.__module__ == module_name and cls.role is not None]
+               if issubclass(cls, AgentBase) and cls.__module__ == module_name
+               and getattr(cls, "role", None) is not None]
     if len(classes) != 1:
         raise SystemExit(f"{path} must define exactly one AgentBase subclass with a role; found "
                          f"{[cls.__name__ for cls in classes] or 'none'}")
@@ -68,11 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None):
+def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     hyperparameters = parse_assignments(args.param)
 
     # --- The learner: a new one from its file, or a saved one to keep training ---
+    learner: AgentBase
     if args.resume:
         learner = load_agent(args.resume, training=True, **hyperparameters)
         if args.env:

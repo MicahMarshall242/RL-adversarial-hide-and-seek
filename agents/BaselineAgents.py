@@ -12,14 +12,20 @@ from __future__ import annotations
 
 import heapq
 from collections import deque
+from typing import ClassVar
 
 import numpy as np
+import numpy.typing as npt
 
 from agents.AgentBase import AgentBase
-from gridworld import DIRS, EAT, FOOD, HIDER, ICE, SEEKER, SPECIAL, TRAP, WAIT, WALL
+from gridworld import (DIRS, EAT, FOOD, HIDER, ICE, SEEKER, SPECIAL, TRAP, WAIT, WALL, Cell, Grid, HideSeekEnv,
+                       Observation)
+
+# Step counts from one cell to every cell of the map.
+DistanceMap = npt.NDArray[np.int32]
 
 # Distance given to cells that cannot be reached at all.
-UNREACHABLE = 10 ** 6
+UNREACHABLE: int = 10 ** 6
 
 
 # =============================================================================
@@ -30,26 +36,26 @@ class RandomAgent(AgentBase):
 
     algo = "random"        # no fixed role: RandomAgent(role="hider") or RandomAgent(role="seeker")
 
-    def choose_action(self, obs: dict) -> int:
+    def choose_action(self, obs: Observation) -> int:
         return int(self.rng.choice(self.legal_actions(obs)))
 
 
 # =============================================================================
 # Path-finding helpers (work on the full map, env.grid)
 # =============================================================================
-def astar_path(grid: np.ndarray, start: tuple, goal: tuple, avoid_traps: bool = True,
-               ice_cost: float = 1.5) -> list[tuple] | None:
+def astar_path(grid: Grid, start: Cell, goal: Cell, avoid_traps: bool = True,
+               ice_cost: float = 1.5) -> list[Cell] | None:
     """Cheapest path from `start` to `goal` as a list of cells (start excluded), or None if unreachable.
     Walls are never entered; traps are avoided unless they are the goal; ice costs extra because you slip."""
     num_rows, num_cols = grid.shape
     blocked_cells = (WALL, TRAP) if avoid_traps else (WALL,)
 
-    def heuristic(cell):
+    def heuristic(cell: Cell) -> int:
         return abs(cell[0] - goal[0]) + abs(cell[1] - goal[1])
 
-    frontier = [(heuristic(start), 0.0, start)]          # (estimated total cost, cost so far, cell)
-    cost_so_far = {start: 0.0}
-    came_from = {}
+    frontier: list[tuple[float, float, Cell]] = [(heuristic(start), 0.0, start)]   # (estimated total, cost so far, cell)
+    cost_so_far: dict[Cell, float] = {start: 0.0}
+    came_from: dict[Cell, Cell] = {}
     while frontier:
         _, cost, current = heapq.heappop(frontier)
         if current == goal:
@@ -63,7 +69,7 @@ def astar_path(grid: np.ndarray, start: tuple, goal: tuple, avoid_traps: bool = 
             continue                                     # stale queue entry: a cheaper route was found later
 
         for row_step, col_step in DIRS.values():
-            neighbor = (current[0] + row_step, current[1] + col_step)
+            neighbor: Cell = (current[0] + row_step, current[1] + col_step)
             if not (0 <= neighbor[0] < num_rows and 0 <= neighbor[1] < num_cols):
                 continue
             if grid[neighbor] in blocked_cells and neighbor != goal:
@@ -76,16 +82,16 @@ def astar_path(grid: np.ndarray, start: tuple, goal: tuple, avoid_traps: bool = 
     return None
 
 
-def bfs_distances(grid: np.ndarray, source: tuple) -> np.ndarray:
+def bfs_distances(grid: Grid, source: Cell) -> DistanceMap:
     """Number of steps from `source` to every cell (walls block; UNREACHABLE where there is no route)."""
     num_rows, num_cols = grid.shape
-    distances = np.full((num_rows, num_cols), UNREACHABLE, dtype=np.int32)
+    distances: DistanceMap = np.full((num_rows, num_cols), UNREACHABLE, dtype=np.int32)
     distances[source] = 0
-    queue = deque([source])
+    queue: deque[Cell] = deque([source])
     while queue:
         current = queue.popleft()
         for row_step, col_step in DIRS.values():
-            neighbor = (current[0] + row_step, current[1] + col_step)
+            neighbor: Cell = (current[0] + row_step, current[1] + col_step)
             if (0 <= neighbor[0] < num_rows and 0 <= neighbor[1] < num_cols and grid[neighbor] != WALL
                     and distances[neighbor] > distances[current] + 1):
                 distances[neighbor] = distances[current] + 1
@@ -93,7 +99,7 @@ def bfs_distances(grid: np.ndarray, source: tuple) -> np.ndarray:
     return distances
 
 
-def move_action_between(current: tuple, next_cell: tuple) -> int:
+def move_action_between(current: Cell, next_cell: Cell) -> int:
     """The move action that goes from `current` to the adjacent `next_cell` (WAIT if they aren't adjacent)."""
     step = (next_cell[0] - current[0], next_cell[1] - current[1])
     for action, direction in DIRS.items():
@@ -114,32 +120,34 @@ class AStarHider(AgentBase):
     role = HIDER
 
     # Scoring of hiding spots (see _safest_cell).
-    SEEKER_DISTANCE_CAP = 40       # beyond this, being further from the seeker doesn't count for more
-    TRAVEL_PENALTY = 0.25          # per step the hider must walk to get there
-    DEAD_END_PENALTY = 4.0         # for cells with at most one walkable neighbour
+    SEEKER_DISTANCE_CAP: ClassVar[int] = 40     # beyond this, being further from the seeker doesn't count for more
+    TRAVEL_PENALTY: ClassVar[float] = 0.25      # per step the hider must walk to get there
+    DEAD_END_PENALTY: ClassVar[float] = 4.0     # for cells with at most one walkable neighbour
     # The seeker distances (in steps) at which a trap is placed.
-    TRAP_DISTANCE_RANGE = (2, 4)
+    TRAP_DISTANCE_RANGE: ClassVar[tuple[int, int]] = (2, 4)
 
-    def __init__(self, env, seed: int | None = None, refuel_at: int = 5, starving_at: int = 3, horizon: int = 15,
-                 flee_dist: int = 10):
+    def __init__(self, env: HideSeekEnv, seed: int | None = None, refuel_at: int = 5, starving_at: int = 3,
+                 horizon: int = 15, flee_dist: int = 10) -> None:
         super().__init__(role=HIDER, seed=seed, config=env.cfg)
-        self.env = env                      # the game it plays in (read directly: it sees the full map)
-        self.refuel_at = refuel_at          # go looking for food at or below this energy
-        self.starving_at = starving_at      # at or below this, go for food even if the seeker gets there first
-        self.horizon = horizon              # hiding spots are searched within this many rows/cols
-        self.flee_dist = flee_dist          # start fleeing when the seeker is this many steps away or closer
+        self.env: HideSeekEnv = env         # the game it plays in (read directly: it sees the full map)
+        self.refuel_at: int = refuel_at     # go looking for food at or below this energy
+        self.starving_at: int = starving_at  # at or below this, go for food even if the seeker gets there first
+        self.horizon: int = horizon         # hiding spots are searched within this many rows/cols
+        self.flee_dist: int = flee_dist     # start fleeing when the seeker is this many steps away or closer
 
-    def choose_action(self, obs: dict) -> int:
+    def choose_action(self, obs: Observation) -> int:
         if self.is_stalled(obs):
             return WAIT                                      # frozen by a trap: nothing has an effect
 
         # --- Full-information view of the game ---
         grid = self.env.grid
-        my_position = tuple(int(value) for value in self.env.state[HIDER]["pos"])
-        seeker_position = tuple(int(value) for value in self.env.state[SEEKER]["pos"])
+        hider_row, hider_col = self.env.state[HIDER]["pos"]
+        seeker_row, seeker_col = self.env.state[SEEKER]["pos"]
+        my_position: Cell = (int(hider_row), int(hider_col))
+        seeker_position: Cell = (int(seeker_row), int(seeker_col))
         my_distances = bfs_distances(grid, my_position)
         seeker_distances = bfs_distances(grid, seeker_position)
-        seeker_distance = seeker_distances[my_position]
+        seeker_distance = int(seeker_distances[my_position])
         energy = obs["energy"]
 
         # --- 1. Hungry: eat, or head for food the seeker can't reach first (any food if starving) ---
@@ -172,7 +180,7 @@ class AStarHider(AgentBase):
     # Helpers
     # -------------------------------------------------------------------------
     @staticmethod
-    def _step_toward_cell(grid: np.ndarray, my_position: tuple, target: tuple) -> int:
+    def _step_toward_cell(grid: Grid, my_position: Cell, target: Cell) -> int:
         """First move of the A* path to `target` (WAIT if already there or unreachable)."""
         if my_position == target:
             return WAIT
@@ -180,14 +188,14 @@ class AStarHider(AgentBase):
         return move_action_between(my_position, path[0]) if path else WAIT
 
     @staticmethod
-    def _nearest_food(grid: np.ndarray, my_distances: np.ndarray) -> tuple | None:
-        food_cells = [tuple(int(value) for value in cell) for cell in np.argwhere(grid == FOOD)]
+    def _nearest_food(grid: Grid, my_distances: DistanceMap) -> Cell | None:
+        food_cells: list[Cell] = [(int(cell[0]), int(cell[1])) for cell in np.argwhere(grid == FOOD)]
         if not food_cells:
             return None
-        return min(food_cells, key=lambda cell: my_distances[cell])
+        return min(food_cells, key=lambda cell: int(my_distances[cell]))
 
-    def _safest_cell(self, grid: np.ndarray, my_position: tuple, my_distances: np.ndarray,
-                     seeker_distances: np.ndarray) -> tuple | None:
+    def _safest_cell(self, grid: Grid, my_position: Cell, my_distances: DistanceMap,
+                     seeker_distances: DistanceMap) -> Cell | None:
         """Best hiding spot within `horizon`: far from the seeker, close to me, not a dead end, and reachable by
         me strictly before the seeker. None if there is no such cell or I'm already standing on it."""
         num_rows, num_cols = grid.shape
@@ -213,16 +221,16 @@ class AStarHider(AgentBase):
         best_row, best_col = np.unravel_index(int(np.argmax(score)), score.shape)
         if not np.isfinite(score[best_row, best_col]):
             return None
-        best_cell = (top + int(best_row), left + int(best_col))
+        best_cell: Cell = (top + int(best_row), left + int(best_col))
         return None if best_cell == my_position else best_cell
 
     @staticmethod
-    def _step_away_from_seeker(grid: np.ndarray, my_position: tuple, seeker_distances: np.ndarray) -> int:
+    def _step_away_from_seeker(grid: Grid, my_position: Cell, seeker_distances: DistanceMap) -> int:
         num_rows, num_cols = grid.shape
-        best_action, best_distance = WAIT, seeker_distances[my_position]
+        best_action, best_distance = WAIT, int(seeker_distances[my_position])
         for action, (row_step, col_step) in DIRS.items():
-            neighbor = (my_position[0] + row_step, my_position[1] + col_step)
+            neighbor: Cell = (my_position[0] + row_step, my_position[1] + col_step)
             if (0 <= neighbor[0] < num_rows and 0 <= neighbor[1] < num_cols
                     and grid[neighbor] not in (WALL, TRAP) and seeker_distances[neighbor] > best_distance):
-                best_action, best_distance = action, seeker_distances[neighbor]
+                best_action, best_distance = action, int(seeker_distances[neighbor])
         return best_action

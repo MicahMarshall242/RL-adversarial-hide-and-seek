@@ -82,7 +82,7 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 ## Adding and training an agent
 
 Each algorithm is one new file in `agents/hiders/` or `agents/seekers/` (template in that folder's `__init__.py`):
-subclass `AgentBase`, set `algo` and `role`, pass hyperparameters to `super().__init__`, and implement `choose_action` (plus `observe` / `end_episode` for learning). No other file needs editing.
+subclass `AgentBase`, set `algo` and `role`, pass hyperparameters to `super().__init__` (so `load()` can rebuild the agent) and also assign them as typed attributes yourself (`self.gamma: float = gamma`), and implement `choose_action` (plus `update(obs, action, reward, next_obs, done)` / `end_episode` for learning). No other file needs editing.
 
     python train.py agents/seekers/dqn_seeker.py --opponent astar --param gamma=0.95
         # saves models/seeker_dqn.pkl, models/seeker_dqn_best.pkl, models/seeker_dqn_history.json

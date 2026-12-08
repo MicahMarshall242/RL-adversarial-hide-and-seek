@@ -14,9 +14,11 @@ from __future__ import annotations
 import pickle
 from dataclasses import dataclass, field
 
+from gridworld import GridConfig
+
 # Learning settings most agents share. Each gets its own AgentData field (None if the agent doesn't have it),
 # so agents should use exactly these attribute names for them.
-COMMON_SETTINGS = ("gamma", "alpha", "epsilon", "epsilon_min", "epsilon_decay")
+COMMON_SETTINGS: tuple[str, ...] = ("gamma", "alpha", "epsilon", "epsilon_min", "epsilon_decay")
 
 
 @dataclass
@@ -27,7 +29,7 @@ class AgentData:
     algo: str | None
     role: str
     seed: int | None
-    config: dict                            # GridConfig as a dict
+    config: GridConfig                      # the game rules it was trained with
 
     # --- Common learning settings, as they were when saved (None = the agent doesn't use it) ---
     gamma: float | None = None              # discount factor
@@ -37,10 +39,10 @@ class AgentData:
     epsilon_decay: float | None = None
 
     # --- The hyperparameters the agent was constructed with (used to rebuild it) ---
-    hyperparameters: dict = field(default_factory=dict)
+    hyperparameters: dict[str, object] = field(default_factory=dict)
 
     # --- Everything else the agent set itself: Q-table, networks, optimizer, ... ---
-    data: dict = field(default_factory=dict)
+    data: dict[str, object] = field(default_factory=dict)
 
 
 def read_agent_data(path: str) -> AgentData:

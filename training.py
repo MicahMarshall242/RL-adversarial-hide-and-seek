@@ -2,7 +2,7 @@
 Training and evaluation for any AgentBase learner (hider or seeker).
 
     from training import make_opponent, train
-    from agents.hiders.qlearning_hider import QLearningHider
+    from agents.hiders.QLearningHider import QLearningHider
     from gridworld import GridConfig, HideSeekEnv
 
     env = HideSeekEnv(GridConfig(size=20, seed=0))
@@ -24,44 +24,93 @@ import dataclasses
 import json
 import time
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import NotRequired, TypedDict
 
 import numpy as np
 
 from agents.AgentBase import MODEL_DIR, AgentBase, load_agent
 from agents.BaselineAgents import AStarHider, RandomAgent
-from gridworld import HIDER, SEEKER, HideSeekEnv
+from gridworld import HIDER, SEEKER, HideSeekEnv, StepInfo
 
 
 # =============================================================================
-# Running episodes
+# Result types
 # =============================================================================
 @dataclass
 class EpisodeResult:
     outcome: str                    # "caught", "hider_starved", "seeker_starved" or "timeout"
     hider_lost: bool
     steps: int
-    returns: dict = field(default_factory=dict)   # role -> total reward this episode
+    returns: dict[str, float] = field(default_factory=dict)   # role -> total reward this episode
 
     def won_by(self, role: str) -> bool:
         return self.hider_lost if role == SEEKER else not self.hider_lost
 
 
-def run_episode(env: HideSeekEnv, agents: dict, seed: int | None = None) -> EpisodeResult:
+class Summary(TypedDict):
+    """Statistics over a batch of episodes, from the learner's point of view."""
+    episodes: int
+    win_rate: float
+    avg_return: float
+    avg_steps: float
+    outcomes: dict[str, int]        # outcome -> number of episodes
+
+
+class TrainLogEntry(Summary):
+    """Rolling statistics over the last `log_every` training episodes."""
+    episode: int
+    seconds: float                  # wall-clock time since training started
+
+
+class EvaluationEntry(Summary):
+    """Eval-mode statistics on the fixed evaluation maps."""
+    episode: int
+
+
+class TrainingSettings(TypedDict):
+    episodes: int
+    log_every: int
+    eval_every: int
+    eval_episodes: int
+    eval_seed: int
+
+
+class TrainingHistory(TypedDict):
+    """Everything train() records; written to <role>_<algo>_history.json."""
+    agent: str
+    opponent: str
+    hyperparameters: dict[str, object]
+    env_config: dict[str, object]
+    training: TrainingSettings
+    train_log: list[TrainLogEntry]
+    evaluations: list[EvaluationEntry]
+    final_model: str
+    best_model: str | None
+    seconds: NotRequired[float]
+
+
+# =============================================================================
+# Running episodes
+# =============================================================================
+def run_episode(env: HideSeekEnv, agents: dict[str, AgentBase], seed: int | None = None) -> EpisodeResult:
     """Play one episode. `agents` maps role -> agent. A learner in training mode learns during this call."""
     observations, _ = env.reset(seed=seed)
     for agent in agents.values():
         agent.reset()
 
-    returns = {role: 0.0 for role in agents}
-    infos = {}
+    returns: dict[str, float] = {role: 0.0 for role in agents}
+    infos: dict[str, StepInfo] = {}
     while env.agents:
         actions = {role: agent.choose_action(observations[role]) for role, agent in agents.items()}
-        observations, rewards, _, _, infos = env.step(actions)
+        next_observations, rewards, _, _, infos = env.step(actions)
+        done = not env.agents                       # the step that ended the episode
         for role, agent in agents.items():
             returns[role] += rewards[role]
-            agent.observe(rewards[role])
+            if agent.training:
+                agent.update(observations[role], actions[role], rewards[role], next_observations[role], done)
+        observations = next_observations
 
     for agent in agents.values():
         agent.end_episode()
@@ -71,8 +120,8 @@ def run_episode(env: HideSeekEnv, agents: dict, seed: int | None = None) -> Epis
                          steps=env.t, returns=returns)
 
 
-def evaluate(env: HideSeekEnv, agents: dict, learner_role: str, episodes: int = 100,
-             seed_start: int = 100_000) -> dict:
+def evaluate(env: HideSeekEnv, agents: dict[str, AgentBase], learner_role: str, episodes: int = 100,
+             seed_start: int = 100_000) -> Summary:
     """Play `episodes` episodes in eval mode on the same fixed maps every time (seeds seed_start, ...).
     Each agent's mode is restored afterwards, and so is the environment's random stream, so evaluating
     does not change which maps training sees next."""
@@ -89,9 +138,9 @@ def evaluate(env: HideSeekEnv, agents: dict, learner_role: str, episodes: int = 
     return summarize(results, learner_role)
 
 
-def summarize(results: list[EpisodeResult], learner_role: str) -> dict:
+def summarize(results: list[EpisodeResult], learner_role: str) -> Summary:
     if not results:
-        return {"episodes": 0}
+        return {"episodes": 0, "win_rate": 0.0, "avg_return": 0.0, "avg_steps": 0.0, "outcomes": {}}
     return {
         "episodes": len(results),
         "win_rate": float(np.mean([result.won_by(learner_role) for result in results])),
@@ -104,7 +153,7 @@ def summarize(results: list[EpisodeResult], learner_role: str) -> dict:
 # =============================================================================
 # Opponents
 # =============================================================================
-OPPONENT_KINDS = ("random", "astar (hider only)", "<path to a saved model>.pkl")
+OPPONENT_KINDS: tuple[str, ...] = ("random", "astar (hider only)", "<path to a saved model>.pkl")
 
 
 def make_opponent(spec: str, role: str, env: HideSeekEnv, seed: int | None = None) -> AgentBase:
@@ -131,7 +180,7 @@ def make_opponent(spec: str, role: str, env: HideSeekEnv, seed: int | None = Non
 # =============================================================================
 def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: int = 5000,
           log_every: int = 100, eval_every: int = 500, eval_episodes: int = 100, eval_seed: int = 100_000,
-          save_dir: str = MODEL_DIR, log: Callable[[str], None] = print) -> dict:
+          save_dir: str = MODEL_DIR, log: Callable[[str], None] = print) -> TrainingHistory:
     """Train `learner` against `opponent` in `env`, logging rolling statistics every `log_every` episodes and
     evaluating every `eval_every` episodes (and at the end). Saves the final model, the best-evaluated model and
     a JSON history. Returns the history dict."""
@@ -141,12 +190,12 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
 
     # --- Setup: who plays, where results go ---
     role = learner.role
-    agents = {role: learner, learner.opponent_role: opponent}
+    agents: dict[str, AgentBase] = {role: learner, learner.opponent_role: opponent}
     final_path = learner.model_path(save_dir)
     stem = final_path[:-len(".pkl")]
     best_path, history_path = f"{stem}_best.pkl", f"{stem}_history.json"
 
-    history = {
+    history: TrainingHistory = {
         "agent": repr(learner), "opponent": repr(opponent),
         "hyperparameters": learner.hyperparameters,
         "env_config": dataclasses.asdict(env.cfg),
@@ -157,13 +206,12 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
         "final_model": final_path, "best_model": None,
     }
     best_win_rate = -1.0
-    recent_results = deque(maxlen=max(1, log_every))
+    recent_results: deque[EpisodeResult] = deque(maxlen=max(1, log_every))
     start_time = time.time()
 
-    def run_evaluation(episode: int):
+    def run_evaluation(episode: int) -> None:
         nonlocal best_win_rate
-        stats = evaluate(env, agents, role, eval_episodes, eval_seed)
-        stats["episode"] = episode
+        stats: EvaluationEntry = {**evaluate(env, agents, role, eval_episodes, eval_seed), "episode": episode}
         history["evaluations"].append(stats)
         improved = stats["win_rate"] > best_win_rate
         if improved:
@@ -181,10 +229,11 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
         recent_results.append(run_episode(env, agents))
 
         if log_every and episode % log_every == 0:
-            stats = summarize(list(recent_results), role)
-            stats.update(episode=episode, seconds=round(time.time() - start_time, 1))
-            history["train_log"].append(stats)
-            log(f"episode {episode:>6}: win rate {stats['win_rate']:.2f}  avg return {stats['avg_return']:+.2f}")
+            log_entry: TrainLogEntry = {**summarize(list(recent_results), role), "episode": episode,
+                                        "seconds": round(time.time() - start_time, 1)}
+            history["train_log"].append(log_entry)
+            log(f"episode {episode:>6}: win rate {log_entry['win_rate']:.2f}  "
+                f"avg return {log_entry['avg_return']:+.2f}")
         if eval_every and episode % eval_every == 0:
             run_evaluation(episode)
 
