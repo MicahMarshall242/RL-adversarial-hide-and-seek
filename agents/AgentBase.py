@@ -119,6 +119,7 @@ class AgentBase(ABC):
 
         # --- Mode: training (explore + learn) or evaluation (play your best, no learning) ---
         self.training: bool = False
+        self.episodes_trained: int = 0          # training episodes so far; saved, so it carries on when resumed
 
         # --- Hyperparameters: recorded so load() can rebuild the agent with the same arguments ---
         self.hyperparameters: dict[str, object] = dict(hyperparameters)

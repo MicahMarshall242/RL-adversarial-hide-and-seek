@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import time
 from collections import Counter, deque
 from collections.abc import Callable
@@ -183,10 +184,11 @@ def make_opponent(spec: str, role: str, env: HideSeekEnv, seed: int | None = Non
 # =============================================================================
 def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: int = 5000,
           log_every: int = 100, eval_every: int = 500, eval_episodes: int = 100, eval_seed: int = 100_000,
-          save_dir: str = MODEL_DIR, log: Callable[[str], None] = print) -> TrainingHistory:
+          save_dir: str = MODEL_DIR, name: str | None = None, log: Callable[[str], None] = print) -> TrainingHistory:
     """Train `learner` against `opponent` in `env`, logging rolling statistics every `log_every` episodes and
     evaluating every `eval_every` episodes (and at the end). Saves the final model, the best-evaluated model and
-    a JSON history. Returns the history dict."""
+    a JSON history, named <name>.pkl, <name>_best.pkl and <name>_history.json in `save_dir` (name defaults to
+    <role>_<algo>). Returns the history dict."""
     if dataclasses.asdict(learner.config) != dataclasses.asdict(env.cfg):
         raise ValueError("learner.config must match env.cfg (the observation size and rules depend on it); "
                          "construct the learner with config=env.cfg")
@@ -194,7 +196,7 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
     # --- Setup: who plays, where results go ---
     role = learner.role
     agents: dict[str, AgentBase] = {role: learner, learner.opponent_role: opponent}
-    final_path = learner.model_path(save_dir)
+    final_path = os.path.join(save_dir, f"{name}.pkl") if name else learner.model_path(save_dir)
     stem = final_path[:-len(".pkl")]
     best_path, history_path = f"{stem}_best.pkl", f"{stem}_history.json"
 
@@ -231,6 +233,7 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
 
     for episode in range(1, episodes + 1):
         result = run_episode(env, agents)
+        learner.episodes_trained += 1
         recent_results.append(result)
         history["episode_returns"].append(result.returns[role])
         history["episode_action_counts"].append(result.action_counts[role])

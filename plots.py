@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 from matplotlib.axes import Axes
+from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
 from gridworld import ACTION_NAMES
@@ -123,6 +124,17 @@ def plot_action_heatmap(ax: Axes, history: TrainingHistory, bins: int) -> None:
     colorbar.ax.tick_params(colors=SECONDARY_TEXT_COLOR, labelcolor=TEXT_COLOR, labelsize=10)
 
 
+def make_figure(history: TrainingHistory, window: int, bins: int) -> Figure:
+    """Both plots in one figure: rolling rewards on top, the action heatmap below."""
+    figure, (reward_ax, action_ax) = plt.subplots(2, 1, figsize=(12, 9), constrained_layout=True,
+                                                  gridspec_kw={"height_ratios": [3, 2]})
+    figure.suptitle(f"{history['agent']} vs {history['opponent']}", color=TEXT_COLOR, fontsize=15,
+                    fontweight="bold", x=0.01, ha="left")
+    plot_rolling_rewards(reward_ax, history, window)
+    plot_action_heatmap(action_ax, history, bins)
+    return figure
+
+
 # =============================================================================
 # Command line
 # =============================================================================
@@ -134,14 +146,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--save", metavar="IMAGE.png", help="write the figure to a file instead of opening a window")
     args = parser.parse_args(argv)
 
-    history = load_history(args.history)
-    figure, (reward_ax, action_ax) = plt.subplots(2, 1, figsize=(12, 9), constrained_layout=True,
-                                                  gridspec_kw={"height_ratios": [3, 2]})
-    figure.suptitle(f"{history['agent']} vs {history['opponent']}", color=TEXT_COLOR, fontsize=15,
-                    fontweight="bold", x=0.01, ha="left")
-    plot_rolling_rewards(reward_ax, history, args.window)
-    plot_action_heatmap(action_ax, history, args.bins)
-
+    figure = make_figure(load_history(args.history), args.window, args.bins)
     if args.save:
         figure.savefig(args.save, dpi=150)
         print(f"saved {args.save}")
