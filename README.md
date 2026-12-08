@@ -77,6 +77,7 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 | `agents/AgentData.py` | `AgentData`: the fixed format an agent is saved in (common settings, hyperparameters, other data) |
 | `agents/BaselineAgents.py` | `RandomAgent` (either role) and `AStarHider` (hider that plans with A* on the full map) |
 | `training.py`, `train.py` | training / evaluation loop and its command line |
+| `plots.py` | plots a training run's history: rolling-average reward and an action heatmap |
 | `agents/hiders/`, `agents/seekers/` | one file per algorithm, per role |
 
 ## Adding and training an agent
@@ -88,6 +89,7 @@ subclass `AgentBase`, set `algo` and `role`, pass hyperparameters to `super().__
         # saves models/seeker_dqn.pkl, models/seeker_dqn_best.pkl, models/seeker_dqn_history.json
     python train.py agents/hiders/qlearning_hider.py --opponent models/seeker_dqn.pkl
     python train.py --resume models/seeker_dqn.pkl --episodes 2000
+    python plots.py models/seeker_dqn_history.json          # --save run.png to write an image
     python play.py                       # trained models appear in the opponent menu
 
 ## Environment API

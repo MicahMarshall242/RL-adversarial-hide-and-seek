@@ -13,7 +13,7 @@ Training and evaluation for any AgentBase learner (hider or seeker).
 Files written to models/:
     <role>_<algo>.pkl              final model
     <role>_<algo>_best.pkl         model with the best evaluation win rate
-    <role>_<algo>_history.json     configs + training / evaluation statistics (for plotting)
+    <role>_<algo>_history.json     configs + training / evaluation statistics (plot with plots.py)
 
 "Win" is from the learner's point of view: the seeker wins when the hider is caught or starves,
 the hider wins otherwise (survives to the time limit, or the seeker starves).
@@ -32,7 +32,7 @@ import numpy as np
 
 from agents.AgentBase import MODEL_DIR, AgentBase, load_agent
 from agents.BaselineAgents import AStarHider, RandomAgent
-from gridworld import HIDER, SEEKER, HideSeekEnv, StepInfo
+from gridworld import ACTION_NAMES, HIDER, SEEKER, HideSeekEnv, StepInfo
 
 
 # =============================================================================
@@ -44,6 +44,7 @@ class EpisodeResult:
     hider_lost: bool
     steps: int
     returns: dict[str, float] = field(default_factory=dict)   # role -> total reward this episode
+    action_counts: dict[str, list[int]] = field(default_factory=dict)   # role -> times each action was chosen
 
     def won_by(self, role: str) -> bool:
         return self.hider_lost if role == SEEKER else not self.hider_lost
@@ -86,6 +87,8 @@ class TrainingHistory(TypedDict):
     training: TrainingSettings
     train_log: list[TrainLogEntry]
     evaluations: list[EvaluationEntry]
+    episode_returns: list[float]                # the learner's total reward in each training episode
+    episode_action_counts: list[list[int]]      # per training episode: times the learner chose each action
     final_model: str
     best_model: str | None
     seconds: NotRequired[float]
@@ -101,6 +104,7 @@ def run_episode(env: HideSeekEnv, agents: dict[str, AgentBase], seed: int | None
         agent.reset()
 
     returns: dict[str, float] = {role: 0.0 for role in agents}
+    action_counts: dict[str, list[int]] = {role: [0] * len(ACTION_NAMES) for role in agents}
     infos: dict[str, StepInfo] = {}
     while env.agents:
         actions = {role: agent.choose_action(observations[role]) for role, agent in agents.items()}
@@ -108,6 +112,7 @@ def run_episode(env: HideSeekEnv, agents: dict[str, AgentBase], seed: int | None
         done = not env.agents                       # the step that ended the episode
         for role, agent in agents.items():
             returns[role] += rewards[role]
+            action_counts[role][actions[role]] += 1
             if agent.training:
                 agent.update(observations[role], actions[role], rewards[role], next_observations[role], done)
         observations = next_observations
@@ -117,7 +122,7 @@ def run_episode(env: HideSeekEnv, agents: dict[str, AgentBase], seed: int | None
 
     hider_info = infos[HIDER]
     return EpisodeResult(outcome=hider_info["outcome"], hider_lost=bool(hider_info["hider_lost"]),
-                         steps=env.t, returns=returns)
+                         steps=env.t, returns=returns, action_counts=action_counts)
 
 
 def evaluate(env: HideSeekEnv, agents: dict[str, AgentBase], learner_role: str, episodes: int = 100,
@@ -203,6 +208,7 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
                      "eval_episodes": eval_episodes, "eval_seed": eval_seed},
         "train_log": [],            # rolling statistics over the last `log_every` training episodes
         "evaluations": [],          # eval-mode statistics on the fixed evaluation maps
+        "episode_returns": [], "episode_action_counts": [],     # one entry per training episode (for plots.py)
         "final_model": final_path, "best_model": None,
     }
     best_win_rate = -1.0
@@ -226,7 +232,10 @@ def train(learner: AgentBase, opponent: AgentBase, env: HideSeekEnv, episodes: i
     log(f"training {learner!r} vs {opponent!r} for {episodes} episodes")
 
     for episode in range(1, episodes + 1):
-        recent_results.append(run_episode(env, agents))
+        result = run_episode(env, agents)
+        recent_results.append(result)
+        history["episode_returns"].append(result.returns[role])
+        history["episode_action_counts"].append(result.action_counts[role])
 
         if log_every and episode % log_every == 0:
             log_entry: TrainLogEntry = {**summarize(list(recent_results), role), "episode": episode,
