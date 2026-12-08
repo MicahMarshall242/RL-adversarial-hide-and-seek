@@ -22,7 +22,7 @@ import numpy as np
 import numpy.typing as npt
 
 from agents.AgentBase import NUM_ACTIONS, OUTSIDE_MAP, AgentBase
-from gridworld import (DIRS, FOOD, ICE, OPEN, SEEKER, SPECIAL, TRAP, WALL, Cell, GridConfig, HideSeekEnv,
+from gridworld import (DIRS, FOOD, ICE, OPEN, PERP, SEEKER, SPECIAL, TRAP, WALL, Cell, GridConfig, HideSeekEnv,
                        Observation, ObservationKey)
 
 Offset = tuple[int, int]         # (row, column) relative to the seeker
@@ -59,10 +59,13 @@ class SeekerMemory:
         self.pos: Cell = (0, 0)
         self.known: dict[Cell, int] = {}          # cell -> terrain last seen there (OUTSIDE_MAP = off the map)
         self.last_seen: Cell | None = None        # where the hider was last seen
+        self.ice_move: tuple[Cell, Cell, int] | None = None   # (start, expected end, move) of a move made off ice
 
     # --- Reading an observation ---
     def look(self, obs: Observation, can_leap: bool) -> Look:
         """Add the current window to the map and work out the hints. Safe to call twice on the same observation."""
+        if self.ice_move is not None:
+            self._correct_ice_slip(obs)
         hider_offset = self._record_window(obs)
         low_energy = obs["energy"] <= self.low_energy_at
         explore_hint, food_hint, chase_hint = self._hints(search_food=low_energy)
@@ -124,8 +127,35 @@ class SeekerMemory:
             if AgentBase.cell_at_offset(obs, k * d_row, k * d_col) in (OUTSIDE_MAP, WALL):
                 break
             cells_moved = k
+        start = self.pos
         if cells_moved:
             self.pos = (self.pos[0] + cells_moved * d_row, self.pos[1] + cells_moved * d_col)
+        if action in DIRS and AgentBase.standing_on(obs) == ICE:
+            self.ice_move = (start, self.pos, action)       # moving off ice can slip: check at the next observation
+
+    def _correct_ice_slip(self, obs: Observation) -> None:
+        """A move off ice can slip: one extra cell forward, or one cell sideways instead. Pick the position, out of
+        those possibilities, whose surroundings best match the map built so far (on a tie, keep the expected one)."""
+        start, expected, action = self.ice_move
+        self.ice_move = None
+        d_row, d_col = DIRS[action]
+        candidates = [expected, (start[0] + 2 * d_row, start[1] + 2 * d_col), start]
+        for sideways in PERP[action]:
+            side_row, side_col = DIRS[sideways]
+            candidates.append((start[0] + side_row, start[1] + side_col))
+        self.pos = min(candidates, key=lambda cell: self._mismatches(obs, cell))
+
+    def _mismatches(self, obs: Observation, position: Cell) -> int:
+        """How many cells of the current window disagree with the map, if I were standing at `position`."""
+        view = obs["view"]
+        radius = view.shape[0] // 2
+        count = 0
+        for window_row, cells in enumerate(view.tolist()):
+            for window_col, cell_type in enumerate(cells):
+                remembered = self.known.get((position[0] + window_row - radius, position[1] + window_col - radius))
+                if remembered is not None and remembered != cell_type:
+                    count += 1
+        return count
 
     # --- Hints: breadth-first search over the known map ---
     def _is_frontier(self, cell: Cell) -> bool:
@@ -193,6 +223,8 @@ class QLearningSeeker(AgentBase):
         epsilon: float = 1.0,           # starting chance of a random action
         epsilon_min: float = 0.05,      # the chance never drops below this
         epsilon_decay: float = 0.999,   # epsilon is multiplied by this after every episode
+        # --- training-only bonus reward ---
+        chase_bonus: float = 0.3,       # for each cell closer to the hider while it stays in view (0 = off)
         # --- action rules ---
         restrict_leap: bool = True,     # only allow a leap when the hider is lined up ahead
     ) -> None:
@@ -201,22 +233,25 @@ class QLearningSeeker(AgentBase):
             role, seed, config,
             gamma=gamma, alpha=alpha,
             epsilon=epsilon, epsilon_min=epsilon_min, epsilon_decay=epsilon_decay,
-            restrict_leap=restrict_leap,
+            chase_bonus=chase_bonus, restrict_leap=restrict_leap,
         )
         self.gamma: float = gamma
         self.alpha: float = alpha
         self.epsilon: float = epsilon
         self.epsilon_min: float = epsilon_min
         self.epsilon_decay: float = epsilon_decay
+        self.chase_bonus: float = chase_bonus
         self.restrict_leap: bool = restrict_leap
 
         self.memory: SeekerMemory = SeekerMemory(self.config.leap_dist, low_energy_at=max(2, self.max_energy // 3))
         self.q_table: dict[State, npt.NDArray[np.float64]] = {}     # state -> one value per action
         self.last_state: State | None = None                        # the state the last action was chosen in
+        self.last_hider_offset: tuple[int, int] | None = None       # hider's offset before the last action
 
     def reset(self) -> None:
         self.memory.reset()
         self.last_state = None
+        self.last_hider_offset = None
 
     @staticmethod
     def state_of(obs: Observation, look: Look) -> State:
@@ -239,12 +274,14 @@ class QLearningSeeker(AgentBase):
             action = int(self.rng.choice(np.array(legal)[values == values.max()]))
 
         self.last_state = state
+        self.last_hider_offset = look.offset
         self.memory.advance(action, obs)
         return action
 
     # --- Learning ---
     def update(self, obs: Observation, action: int, reward: float, next_obs: Observation, done: bool) -> None:
         next_look = self.memory.look(next_obs, self.can_use_special(next_obs))
+        reward += self.chase_bonus_for(next_look)
 
         # Q-learning target: reward + gamma * (value of the best allowed action in the next state).
         next_legal = allowed_actions(self, next_obs, next_look, self.restrict_leap)
@@ -253,6 +290,15 @@ class QLearningSeeker(AgentBase):
 
         values = self.q_table.setdefault(self.last_state, np.zeros(NUM_ACTIONS))
         values[action] += self.alpha * (target - values[action])
+
+    def chase_bonus_for(self, next_look: Look) -> float:
+        """Training-only extra reward: a bonus for each cell closer to the hider while it stays in view (negative if
+        the gap grows, so moving back and forth earns nothing overall). update() is never called when playing."""
+        if next_look.offset is None or self.last_hider_offset is None:
+            return 0.0
+        distance_before = abs(self.last_hider_offset[0]) + abs(self.last_hider_offset[1])
+        distance_after = abs(next_look.offset[0]) + abs(next_look.offset[1])
+        return self.chase_bonus * (distance_before - distance_after)
 
     def end_episode(self) -> None:
         if self.training:
