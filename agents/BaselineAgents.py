@@ -3,9 +3,10 @@ Baseline agents built on AgentBase: non-learning opponents to train against and 
 
     RandomAgent(role, seed, config)   either role   picks a legal action uniformly at random
     AStarHider(env, seed)             hider only    plans its escape with A* on the full map
+    AStarSeeker(env, seed)            seeker only   chases the hider with A* on the full map, leaps when lined up
 
-AStarHider sees everything: it reads the whole map and both positions straight from the environment instead of
-using its observation, which is why it is constructed with the env it plays in. Learning agents must only use
+AStarHider and AStarSeeker see everything: they read the whole map and both positions straight from the environment instead of
+using its observation, which is why they are constructed with the env they play in. Learning agents must only use
 their observation.
 """
 from __future__ import annotations
@@ -108,6 +109,14 @@ def move_action_between(current: Cell, next_cell: Cell) -> int:
     return WAIT
 
 
+def nearest_food(grid: Grid, my_distances: DistanceMap) -> Cell | None:
+    """The food cell with the fewest steps from me (None if there is no food on the map)."""
+    food_cells: list[Cell] = [(int(cell[0]), int(cell[1])) for cell in np.argwhere(grid == FOOD)]
+    if not food_cells:
+        return None
+    return min(food_cells, key=lambda cell: int(my_distances[cell]))
+
+
 # =============================================================================
 # AStarHider
 # =============================================================================
@@ -154,7 +163,7 @@ class AStarHider(AgentBase):
         if energy <= self.refuel_at:
             if grid[my_position] == FOOD:
                 return EAT
-            food = self._nearest_food(grid, my_distances)
+            food = nearest_food(grid, my_distances)
             if food is not None and (my_distances[food] < seeker_distances[food] or energy <= self.starving_at):
                 return self._step_toward_cell(grid, my_position, food)
 
@@ -186,13 +195,6 @@ class AStarHider(AgentBase):
             return WAIT
         path = astar_path(grid, my_position, target)
         return move_action_between(my_position, path[0]) if path else WAIT
-
-    @staticmethod
-    def _nearest_food(grid: Grid, my_distances: DistanceMap) -> Cell | None:
-        food_cells: list[Cell] = [(int(cell[0]), int(cell[1])) for cell in np.argwhere(grid == FOOD)]
-        if not food_cells:
-            return None
-        return min(food_cells, key=lambda cell: int(my_distances[cell]))
 
     def _safest_cell(self, grid: Grid, my_position: Cell, my_distances: DistanceMap,
                      seeker_distances: DistanceMap) -> Cell | None:
@@ -234,3 +236,78 @@ class AStarHider(AgentBase):
                     and grid[neighbor] not in (WALL, TRAP) and seeker_distances[neighbor] > best_distance):
                 best_action, best_distance = action, int(seeker_distances[neighbor])
         return best_action
+
+
+# =============================================================================
+# AStarSeeker
+# =============================================================================
+class AStarSeeker(AgentBase):
+    """Full-information seeker. Chases the hider along the A* path, leaps (SPECIAL) when the hider is straight ahead
+    within leap range, and goes to eat when hungry unless the hider is within leap range."""
+
+    algo = "astar"
+    role = SEEKER
+
+    def __init__(self, env: HideSeekEnv, seed: int | None = None, refuel_at: int = 4, starving_at: int = 2) -> None:
+        super().__init__(role=SEEKER, seed=seed, config=env.cfg)
+        self.env: HideSeekEnv = env         # the game it plays in (read directly: it sees the full map)
+        self.refuel_at: int = refuel_at     # go for food at or below this energy, unless the hider is about to be caught
+        self.starving_at: int = starving_at  # at or below this, go for food no matter where the hider is
+
+    def choose_action(self, obs: Observation) -> int:
+        if self.is_stalled(obs):
+            return WAIT                                      # frozen by a trap: nothing has an effect
+
+        # --- Full-information view of the game ---
+        grid = self.env.grid
+        seeker_row, seeker_col = self.env.state[SEEKER]["pos"]
+        hider_row, hider_col = self.env.state[HIDER]["pos"]
+        my_position: Cell = (int(seeker_row), int(seeker_col))
+        hider_position: Cell = (int(hider_row), int(hider_col))
+        my_distances = bfs_distances(grid, my_position)
+        hider_distance = int(my_distances[hider_position])
+        energy = obs["energy"]
+
+        # --- 1. Hider straight ahead within leap range: leap (keeping 1 energy in reserve) ---
+        if (self.can_use_special(obs) and energy >= self.special_cost + 1
+                and self._leap_hits(grid, my_position, obs["facing"], hider_position)):
+            return SPECIAL
+
+        # --- 2. Hungry: eat, or head for the nearest food (unless the hider is almost caught) ---
+        hider_almost_caught = hider_distance <= self.config.leap_dist
+        if energy <= self.starving_at or (energy <= self.refuel_at and not hider_almost_caught):
+            if grid[my_position] == FOOD:
+                return EAT
+            food = nearest_food(grid, my_distances)
+            if food is not None:
+                return self._step_toward_cell(grid, my_position, food)
+
+        # --- 3. Chase: first step of the A* path to the hider ---
+        return self._step_toward_cell(grid, my_position, hider_position)
+
+    # -------------------------------------------------------------------------
+    # Helpers
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _step_toward_cell(grid: Grid, my_position: Cell, target: Cell) -> int:
+        """First move of the A* path to `target`, going over traps only if there is no other way
+        (WAIT if already there or unreachable)."""
+        if my_position == target:
+            return WAIT
+        path = astar_path(grid, my_position, target) or astar_path(grid, my_position, target, avoid_traps=False)
+        return move_action_between(my_position, path[0]) if path else WAIT
+
+    def _leap_hits(self, grid: Grid, my_position: Cell, facing: int, hider_position: Cell) -> bool:
+        """Would a leap in the `facing` direction pass through the hider's cell? Like the environment, the leap
+        stops at walls and the edge of the map. The hider moves before the seeker in each step, so it may still
+        step out of the way."""
+        num_rows, num_cols = grid.shape
+        row_step, col_step = DIRS[facing]
+        row, col = my_position
+        for _ in range(self.config.leap_dist):
+            row, col = row + row_step, col + col_step
+            if not (0 <= row < num_rows and 0 <= col < num_cols) or grid[row, col] == WALL:
+                return False
+            if (row, col) == hider_position:
+                return True
+        return False

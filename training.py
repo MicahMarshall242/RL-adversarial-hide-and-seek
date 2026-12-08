@@ -31,7 +31,7 @@ from typing import NotRequired, TypedDict
 import numpy as np
 
 from agents.AgentBase import MODEL_DIR, AgentBase, load_agent
-from agents.BaselineAgents import AStarHider, RandomAgent
+from agents.BaselineAgents import AStarHider, AStarSeeker, RandomAgent
 from gridworld import ACTION_NAMES, HIDER, SEEKER, HideSeekEnv, StepInfo
 
 
@@ -158,20 +158,18 @@ def summarize(results: list[EpisodeResult], learner_role: str) -> Summary:
 # =============================================================================
 # Opponents
 # =============================================================================
-OPPONENT_KINDS: tuple[str, ...] = ("random", "astar (hider only)", "<path to a saved model>.pkl")
+OPPONENT_KINDS: tuple[str, ...] = ("random", "astar", "<path to a saved model>.pkl")
 
 
 def make_opponent(spec: str, role: str, env: HideSeekEnv, seed: int | None = None) -> AgentBase:
     """An opponent for `role`, in eval mode:
         "random"         RandomAgent
-        "astar"          AStarHider (hider only)
+        "astar"          AStarHider or AStarSeeker
         "models/x.pkl"   a saved agent (plays its best, does not learn)"""
     if spec == "random":
         return RandomAgent(role=role, seed=seed, config=env.cfg)
     if spec == "astar":
-        if role != HIDER:
-            raise ValueError("the A* opponent only exists for the hider role")
-        return AStarHider(env, seed=seed)
+        return AStarHider(env, seed=seed) if role == HIDER else AStarSeeker(env, seed=seed)
     if spec.endswith(".pkl"):
         opponent = load_agent(spec)
         if opponent.role != role:

@@ -128,7 +128,7 @@ def choose_role() -> str:
         print("  Please enter 1, 2 or 3.")
 
 # Built-in computer opponents per role (the first one is the default).
-BUILTIN_OPPONENTS: dict[str, list[str]] = {HIDER: ["astar", "random"], SEEKER: ["random"]}
+BUILTIN_OPPONENTS: dict[str, list[str]] = {HIDER: ["astar", "random"], SEEKER: ["random", "astar"]}
 
 
 def trained_models(role: str, directory: str = MODEL_DIR) -> list[str]:

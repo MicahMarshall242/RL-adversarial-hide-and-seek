@@ -75,7 +75,7 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 | `play.py` | terminal prompts + playable game; `make_agents` chooses the computer opponents |
 | `agents/AgentBase.py` | `AgentBase`: the methods every agent has, observation/action helpers; `save` / `load` / `load_agent` |
 | `agents/AgentData.py` | `AgentData`: the fixed format an agent is saved in (common settings, hyperparameters, other data) |
-| `agents/BaselineAgents.py` | `RandomAgent` (either role) and `AStarHider` (hider that plans with A* on the full map) |
+| `agents/BaselineAgents.py` | `RandomAgent` (either role), `AStarHider` and `AStarSeeker` (plan with A* on the full map) |
 | `training.py`, `train.py` | training / evaluation loop and its command line |
 | `plots.py` | plots a training run's history: rolling-average reward and an action heatmap |
 | `agents/hiders/`, `agents/seekers/` | one file per algorithm, per role |
