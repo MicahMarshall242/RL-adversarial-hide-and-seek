@@ -6,13 +6,16 @@ Plots for a training run, read from the history file train() writes.
     python plots.py models/hider_qlearning_history.json --window 200 --bins 40
 
 Top:     the learner's reward per training episode, with a rolling average over `--window` episodes.
-Bottom:  heatmap of how often the learner chose each action, over training (episodes grouped into `--bins`
+Middle:  heatmap of how often the learner chose each action, over training (episodes grouped into `--bins`
          columns; each column sums to 1). Training actions include exploration, so early columns look random.
+Bottom:  how the training episodes ended (caught, hider starved, seeker starved, timeout), as the share of each
+         logging interval (log_every episodes, e.g. 100; neighbouring intervals are merged when there are many).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -30,6 +33,16 @@ TEXT_COLOR = "#191919"
 SECONDARY_TEXT_COLOR = "#666666"
 GRID_COLOR = "#e7e7e7"
 ZERO_COLOR = "#999999"
+SURFACE_COLOR = "#ffffff"
+
+# How an episode can end (the history's outcome names), in stacking order from the bottom, with fixed colors.
+OUTCOMES = [
+    ("caught", "caught", "#257de0"),
+    ("hider_starved", "hider starved", "#f47230"),
+    ("seeker_starved", "seeker starved", "#00b894"),
+    ("timeout", "timeout (hider evaded)", "#f2a600"),
+]
+MAX_OUTCOME_BARS = 60        # more logging intervals than this are merged into wider bars, so bars stay readable
 
 
 # =============================================================================
@@ -60,6 +73,25 @@ def action_shares(action_counts: list[list[int]], bins: int) -> npt.NDArray[np.f
     groups = np.array_split(counts, max(1, min(bins, len(counts))))         # consecutive groups of episodes
     totals = np.stack([group.sum(axis=0) for group in groups], axis=1)      # (actions, bins)
     return totals / np.maximum(totals.sum(axis=0, keepdims=True), 1.0)
+
+
+def outcome_shares(history: TrainingHistory,
+                   max_bars: int = MAX_OUTCOME_BARS) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64],
+                                                           npt.NDArray[np.float64]]:
+    """From the training log: (last episode of each bar, episodes in each bar, (outcomes, bars) shares).
+    Each log entry covers the log_every episodes before it; consecutive entries are summed when there are more
+    than max_bars of them."""
+    log = history["train_log"]
+    group_size = max(1, math.ceil(len(log) / max_bars))
+    ends, sizes, shares = [], [], []
+    for start in range(0, len(log), group_size):
+        group = log[start:start + group_size]
+        counts = np.array([sum(entry["outcomes"].get(name, 0) for entry in group) for name, _, _ in OUTCOMES],
+                          dtype=np.float64)
+        ends.append(group[-1]["episode"])
+        sizes.append(sum(entry["episodes"] for entry in group))
+        shares.append(counts / max(counts.sum(), 1.0))
+    return np.array(ends, dtype=np.float64), np.array(sizes, dtype=np.float64), np.array(shares).T
 
 
 # =============================================================================
@@ -124,14 +156,57 @@ def plot_action_heatmap(ax: Axes, history: TrainingHistory, bins: int) -> None:
     colorbar.ax.tick_params(colors=SECONDARY_TEXT_COLOR, labelcolor=TEXT_COLOR, labelsize=10)
 
 
+def plot_outcomes(ax: Axes, history: TrainingHistory) -> None:
+    """Stacked bars: the share of each interval's training episodes that ended each way."""
+    if not history["train_log"]:
+        ax.set_axis_off()
+        ax.set_title("How episodes ended: no training log (log_every was 0)", color=TEXT_COLOR, loc="left")
+        return
+    ends, sizes, shares = outcome_shares(history)
+    centers = ends - sizes / 2 + 0.5
+
+    # Stacked segments, separated by a thin gap in the surface color.
+    bottoms = np.zeros(len(ends))
+    for (_, label, color), row in zip(OUTCOMES, shares):
+        ax.bar(centers, row, width=sizes, bottom=bottoms, color=color, label=label,
+               edgecolor=SURFACE_COLOR, linewidth=1.0, zorder=2)
+        bottoms += row
+
+    # Direct labels: the last interval's share of each outcome, beside its segment (small ones are skipped).
+    last_bottom = 0.0
+    for (_, label, _), share in zip(OUTCOMES, shares[:, -1]):
+        if share >= 0.05:
+            ax.annotate(f"{label.split(' (')[0]} {share:.0%}", (ends[-1] + 0.5, last_bottom + share / 2), xytext=(6, 0),
+                        textcoords="offset points", color=TEXT_COLOR, fontsize=10, va="center",
+                        annotation_clip=False)
+        last_bottom += float(share)
+
+    interval = int(sizes[0]) if len(sizes) else 0
+    ax.set_xlim(0.5, ends[-1] + 0.5)
+    ax.set_ylim(0, 1)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:.0%}"))
+    ax.grid(axis="y", color=GRID_COLOR, linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.set_xlabel("training episode", color=TEXT_COLOR)
+    ax.set_ylabel("share of episodes", color=TEXT_COLOR)
+    ax.set_title(f"How episodes ended  (per {interval:,} training episodes)", color=TEXT_COLOR, loc="left",
+                 fontsize=12, pad=26)
+    legend = ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncol=len(OUTCOMES), frameon=False,
+                       fontsize=10, handlelength=1.0, handleheight=1.0, borderaxespad=0)
+    for text in legend.get_texts():
+        text.set_color(TEXT_COLOR)
+    style_axes(ax)
+
+
 def make_figure(history: TrainingHistory, window: int, bins: int) -> Figure:
-    """Both plots in one figure: rolling rewards on top, the action heatmap below."""
-    figure, (reward_ax, action_ax) = plt.subplots(2, 1, figsize=(12, 9), constrained_layout=True,
-                                                  gridspec_kw={"height_ratios": [3, 2]})
+    """All three plots in one figure: rolling rewards, the action heatmap, and how episodes ended."""
+    figure, (reward_ax, action_ax, outcome_ax) = plt.subplots(3, 1, figsize=(12, 13), constrained_layout=True,
+                                                              gridspec_kw={"height_ratios": [3, 2, 2.2]})
     figure.suptitle(f"{history['agent']} vs {history['opponent']}", color=TEXT_COLOR, fontsize=15,
                     fontweight="bold", x=0.01, ha="left")
     plot_rolling_rewards(reward_ax, history, window)
     plot_action_heatmap(action_ax, history, bins)
+    plot_outcomes(outcome_ax, history)
     return figure
 
 

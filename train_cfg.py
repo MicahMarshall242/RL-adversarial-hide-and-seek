@@ -34,10 +34,10 @@ LOAD_MODEL = ""                  # a saved model to keep training, e.g. "models/
                                  # It keeps its own settings and environment, so AGENT, gamma, decay_rate, n_steps
                                  # and the FIXED section are ignored. "" = a new agent built from the settings below.
 AGENT = "qlearning_hider"        # one of AGENT_FILES below
-gamma = 0.99                     # discount factor
+gamma = 0.999                     # discount factor
 decay_rate = 0.999              # epsilon is multiplied by this after every episode (DQN ~0.995)
 n_steps = 1                      # n-step returns, DQN only (1 = ordinary one-step)
-num_episodes = 5000            # training episodes (when resuming: episodes to add)
+num_episodes = 10000            # training episodes (when resuming: episodes to add)
 
 # =============================================================================
 # FIXED: keep these the same so runs stay comparable
