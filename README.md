@@ -48,7 +48,8 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 - **Ice:** moving off an ice cell slips with probability 0.3 (extra cell forward 10%, sideways 20%).
 - **Energy:** each agent has its own countdown and loses 1 energy every `energy_interval` *active* steps. Moving, eating and using a
   special count; **waiting and being frozen in a trap do not**. At 0 energy the agent starves and **the episode ends**.
-- **Food:** eating restores `max(1, round(10 / (1 + energy)))` energy (lower energy = bigger gain) and gives reward `1 / (1 + energy)`.
+- **Food:** `food_ratio` (default 0.05) of all cells start with food, so bigger maps get more (20 on a 20x20 map). Eating
+  refills energy completely and gives reward `1 / (1 + energy)`.
   The cell regrows after `food_respawn` steps. Eating on a non-food cell costs 0.1.
 - **Hider special = trap:** costs 2 energy, placed on the hider's own bare-grass cell, and only where there is still a free way around
   it. An agent that steps on it is frozen for 3 steps, then the trap is gone.

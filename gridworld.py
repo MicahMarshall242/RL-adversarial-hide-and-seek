@@ -113,9 +113,8 @@ class GridConfig:
     ice_glob: float = 0.5           # same clumping control as wall_glob, but for ice
 
     # --- food ---
-    n_food: int = 4                 # number of food cells placed at reset
-    food_respawn: int = 25          # steps until an eaten cell regrows
-    food_scale: float = 10.0        # eating restores max(1, round(food_scale / (1 + energy))): lower energy -> bigger gain
+    food_ratio: float = 0.05        # fraction of all cells that start with food (at least 1), so bigger maps get more
+    food_respawn: int = 25          # steps until an eaten cell regrows; eating refills energy to max_energy
 
     # --- energy ---
     max_energy: int = 10
@@ -143,6 +142,10 @@ class GridConfig:
     eat_scale: float = 1.0          # eat reward = eat_scale / (1 + energy)
     empty_eat_penalty: float = 0.1  # eating on a non-food cell
     seed: int | None = None
+
+    def num_food(self) -> int:
+        """How many food cells are placed at reset: food_ratio of all cells, at least 1."""
+        return max(1, int(round(self.food_ratio * self.size * self.size)))
 
 
 # =============================================================================
@@ -303,7 +306,7 @@ class HideSeekEnv:
 
         # --- Walls: take the highest-scoring cells of a smooth noise field (exact density, blobby) ---
         num_walls = int(round(cfg.wall_density * total_cells))
-        num_walls = max(0, min(num_walls, total_cells - max(4, cfg.n_food + 2)))  # always leave room for agents and food
+        num_walls = max(0, min(num_walls, total_cells - max(4, cfg.num_food() + 2)))  # always leave room for agents and food
         cells_by_score = np.argsort(-self._smooth_noise(cfg.wall_glob).ravel())
         grid.ravel()[cells_by_score[:num_walls]] = WALL
 
@@ -376,7 +379,7 @@ class HideSeekEnv:
         # --- Food: scatter on walkable cells not occupied by an agent ---
         food_candidates = [cell for cell in walkable_cells if cell not in (hider_pos, seeker_pos)]
         self.food_timers = {}                     # eaten cell -> steps until it regrows
-        num_food = min(cfg.n_food, len(food_candidates))
+        num_food = min(cfg.num_food(), len(food_candidates))
         for candidate_idx in self.rng.choice(len(food_candidates), size=num_food, replace=False):
             self.grid[food_candidates[candidate_idx]] = FOOD
 
@@ -452,8 +455,7 @@ class HideSeekEnv:
             if self.grid[agent_state["pos"]] == FOOD:
                 energy = agent_state["energy"]
                 reward += cfg.eat_scale / (1 + energy)            # hungrier -> bigger reward
-                energy_gain = max(1, int(round(cfg.food_scale / (1 + energy))))
-                agent_state["energy"] = min(cfg.max_energy, energy + energy_gain)
+                agent_state["energy"] = cfg.max_energy                 # food always refills energy completely
                 self.grid[agent_state["pos"]] = self.base_grid[agent_state["pos"]]  # OPEN, or ICE if food grew on ice
                 self.food_timers[agent_state["pos"]] = cfg.food_respawn
             else:

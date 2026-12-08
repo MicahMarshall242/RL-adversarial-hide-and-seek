@@ -59,7 +59,7 @@ GROUPS: dict[str, list[PromptSpec]] = {
         ("ice_glob", "Ice glob size", float, 0, 1, 0.5, "0 = scattered, 1 = big patches"),
     ],
     "Food": [
-        ("n_food", "Food supply (cells with food)", int, 10, 500, 4, ""),
+        ("food_ratio", "Food supply (fraction of cells with food)", float, 0, 1, 0.05, "0.05 = 20 food cells on a 20x20 map"),
         ("food_respawn", "Food respawn interval (steps)", int, 1, 1000, 25, ""),
     ],
     "Special abilities": [
