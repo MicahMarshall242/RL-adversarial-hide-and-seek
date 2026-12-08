@@ -18,6 +18,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 from matplotlib.axes import Axes
+from matplotlib.ticker import FuncFormatter
 
 from gridworld import ACTION_NAMES
 from training import TrainingHistory
@@ -27,6 +28,7 @@ LINE_COLOR = "#257de0"
 TEXT_COLOR = "#191919"
 SECONDARY_TEXT_COLOR = "#666666"
 GRID_COLOR = "#e7e7e7"
+ZERO_COLOR = "#999999"
 
 
 # =============================================================================
@@ -43,9 +45,12 @@ def load_history(path: str) -> TrainingHistory:
 
 
 def rolling_average(values: list[float], window: int) -> npt.NDArray[np.float64]:
-    """Mean of each `window` consecutive values (the first window - 1 episodes have no full window)."""
-    window = max(1, min(window, len(values)))
-    return np.convolve(np.asarray(values, dtype=np.float64), np.ones(window) / window, mode="valid")
+    """Average of the last `window` episodes, one value per episode (early episodes average what exists so far)."""
+    data = np.asarray(values, dtype=np.float64)
+    window = max(1, min(window, len(data)))
+    running_total = np.cumsum(np.insert(data, 0, 0.0))
+    starts = np.maximum(np.arange(1, len(data) + 1) - window, 0)
+    return (running_total[1:] - running_total[starts]) / (np.arange(1, len(data) + 1) - starts)
 
 
 def action_shares(action_counts: list[list[int]], bins: int) -> npt.NDArray[np.float64]:
@@ -62,26 +67,38 @@ def action_shares(action_counts: list[list[int]], bins: int) -> npt.NDArray[np.f
 def style_axes(ax: Axes) -> None:
     ax.spines[["top", "right"]].set_visible(False)
     ax.spines[["left", "bottom"]].set_color(SECONDARY_TEXT_COLOR)
-    ax.tick_params(colors=SECONDARY_TEXT_COLOR, labelcolor=TEXT_COLOR)
+    ax.tick_params(colors=SECONDARY_TEXT_COLOR, labelcolor=TEXT_COLOR, labelsize=10)
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:,.0f}"))
 
 
 def plot_rolling_rewards(ax: Axes, history: TrainingHistory, window: int) -> None:
-    returns = history["episode_returns"]
+    returns = np.asarray(history["episode_returns"], dtype=np.float64)
     episodes = np.arange(1, len(returns) + 1)
-    averages = rolling_average(returns, window)
-    window_used = len(returns) - len(averages) + 1
+    averages = rolling_average(history["episode_returns"], window)
+    window_used = min(max(1, window), len(returns))
 
-    ax.plot(episodes, returns, color=LINE_COLOR, alpha=0.2, linewidth=0.8, label="each episode")
-    ax.plot(episodes[window_used - 1:], averages, color=LINE_COLOR, linewidth=2,
-            label=f"rolling average ({window_used} episodes)")
-    ax.axhline(0, color=SECONDARY_TEXT_COLOR, linewidth=0.8)
+    # Single episodes are very noisy, so they are drawn as faint dots behind the average.
+    ax.scatter(episodes, returns, s=6, color=LINE_COLOR, alpha=0.18, linewidths=0, zorder=2)
+    ax.plot(episodes, averages, color=LINE_COLOR, linewidth=2.5, solid_capstyle="round", zorder=3)
+    ax.axhline(0, color=ZERO_COLOR, linewidth=1, linestyle=(0, (4, 3)), zorder=1)
+
+    # Label the end of the line with its value instead of using a legend.
+    ax.annotate(f"{averages[-1]:.1f}", (episodes[-1], averages[-1]), xytext=(8, 0), textcoords="offset points",
+                color=LINE_COLOR, fontsize=11, fontweight="bold", va="center", annotation_clip=False)
+    ax.scatter([episodes[-1]], [averages[-1]], s=40, color=LINE_COLOR, zorder=4, clip_on=False)
+
+    # Fit the view to the average and the bulk of the episodes (not to the rare extremes).
+    low, high = np.percentile(returns, [1, 99])
+    low, high = min(low, averages.min(), 0.0), max(high, averages.max(), 0.0)
+    margin = 0.08 * (high - low or 1.0)
+    ax.set_ylim(low - margin, high + margin)
+    ax.set_xlim(1, len(returns))
     ax.grid(axis="y", color=GRID_COLOR, linewidth=0.8)
     ax.set_axisbelow(True)
-    ax.set_xlim(1, len(returns))
     ax.set_xlabel("training episode", color=TEXT_COLOR)
     ax.set_ylabel("episode reward", color=TEXT_COLOR)
-    ax.set_title("Reward per episode", color=TEXT_COLOR, loc="left")
-    ax.legend(frameon=False, labelcolor=TEXT_COLOR, loc="lower right")
+    ax.set_title(f"Reward per episode  (line: average of the last {window_used} episodes, dots: single episodes)",
+                 color=TEXT_COLOR, loc="left", fontsize=12)
     style_axes(ax)
 
 
@@ -93,12 +110,17 @@ def plot_action_heatmap(ax: Axes, history: TrainingHistory, bins: int) -> None:
                       extent=(0.5, episode_count + 0.5, len(ACTION_NAMES) - 0.5, -0.5), interpolation="nearest")
     ax.set_yticks(range(len(ACTION_NAMES)), ACTION_NAMES)
     ax.set_xlabel("training episode", color=TEXT_COLOR)
-    ax.set_title("Share of actions chosen (training, includes exploration)", color=TEXT_COLOR, loc="left")
+    ax.set_title("Share of actions chosen  (includes exploration, so early columns look random)",
+                 color=TEXT_COLOR, loc="left", fontsize=12)
     style_axes(ax)
-    colorbar = ax.figure.colorbar(image, ax=ax, pad=0.01)
+    ax.tick_params(length=0)
+    ax.spines[["left", "bottom"]].set_visible(False)
+
+    # Percent colorbar, one label per tick.
+    colorbar = ax.figure.colorbar(image, ax=ax, pad=0.01, format=FuncFormatter(lambda value, _: f"{value:.0%}"))
     colorbar.set_label("share of the learner's actions", color=TEXT_COLOR)
     colorbar.outline.set_visible(False)
-    colorbar.ax.tick_params(colors=SECONDARY_TEXT_COLOR, labelcolor=TEXT_COLOR)
+    colorbar.ax.tick_params(colors=SECONDARY_TEXT_COLOR, labelcolor=TEXT_COLOR, labelsize=10)
 
 
 # =============================================================================
@@ -113,8 +135,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     history = load_history(args.history)
-    figure, (reward_ax, action_ax) = plt.subplots(2, 1, figsize=(11, 8), constrained_layout=True)
-    figure.suptitle(f"{history['agent']} vs {history['opponent']}", color=TEXT_COLOR)
+    figure, (reward_ax, action_ax) = plt.subplots(2, 1, figsize=(12, 9), constrained_layout=True,
+                                                  gridspec_kw={"height_ratios": [3, 2]})
+    figure.suptitle(f"{history['agent']} vs {history['opponent']}", color=TEXT_COLOR, fontsize=15,
+                    fontweight="bold", x=0.01, ha="left")
     plot_rolling_rewards(reward_ax, history, args.window)
     plot_action_heatmap(action_ax, history, args.bins)
 
