@@ -19,7 +19,7 @@ import sys
 import time
 
 from agents import MODEL_DIR, SPECIAL_ABILITY
-from agents.training import make_opponent
+from training import make_opponent
 from gridworld import (DOWN, EAT, HIDER, LEFT, RIGHT, SEEKER, SPECIAL, UP, WAIT, GridConfig, HideSeekEnv)
 
 
@@ -127,7 +127,7 @@ def choose_computer(role: str) -> str:
     for number, option in enumerate(options, 1):
         print(f"  {number}) {option}")
     if len(options) == len(BUILTIN_OPPONENTS[role]):
-        print(f"  (no trained {role} models yet: python -m agents.train agents/{role}s/<file>.py)")
+        print(f"  (no trained {role} models yet: python train.py agents/{role}s/<file>.py)")
     while True:
         try:
             raw = input(f"Type a name, number or model path [{options[0]}]: ").strip() or options[0]

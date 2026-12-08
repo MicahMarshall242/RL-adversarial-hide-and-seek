@@ -19,7 +19,7 @@ Hider agents. Add one file per algorithm, e.g. agents/hiders/qlearning_hider.py:
 
 Name these settings gamma / alpha / epsilon / epsilon_min / epsilon_decay so they are saved in their
 own fields (see agents/AgentData.py).
-Train it with:  python -m agents.train agents/hiders/qlearning_hider.py --opponent random
+Train it with:  python train.py agents/hiders/qlearning_hider.py --opponent random
 Load a trained one with  <ClassName>.load("models/<file>.pkl")  or  load_agent("models/<file>.pkl").
 See agents/AgentBase.py for the full interface and the helpers.
 """

@@ -1,10 +1,10 @@
 """
 Command-line trainer (run from the repository root).
 
-    python -m agents.train agents/hiders/qlearning_hider.py --opponent random --episodes 5000
-    python -m agents.train agents/seekers/dqn_seeker.py --opponent astar --param gamma=0.95 --param hidden=128
-    python -m agents.train agents/hiders/qlearning_hider.py --opponent models/seeker_dqn.pkl --env size=20
-    python -m agents.train --resume models/hider_qlearning.pkl --episodes 2000
+    python train.py agents/hiders/qlearning_hider.py --opponent random --episodes 5000
+    python train.py agents/seekers/dqn_seeker.py --opponent astar --param gamma=0.95 --param hidden=128
+    python train.py agents/hiders/qlearning_hider.py --opponent models/seeker_dqn.pkl --env size=20
+    python train.py --resume models/hider_qlearning.pkl --episodes 2000
 
 AGENT_FILE          the file that defines the agent class (exactly one AgentBase subclass with a role)
 --param KEY=VALUE   hyperparameter for the agent's constructor (gamma, alpha, epsilon, hidden, ...); repeatable.
@@ -22,7 +22,7 @@ import inspect
 import os
 
 from agents.AgentBase import AgentBase, load_agent
-from agents.training import OPPONENT_KINDS, make_opponent, train
+from training import OPPONENT_KINDS, make_opponent, train
 from gridworld import SEEKER, GridConfig, HideSeekEnv
 
 

@@ -76,7 +76,7 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 | `agents/AgentBase.py` | `AgentBase`: the methods every agent has, observation/action helpers; `save` / `load` / `load_agent` |
 | `agents/AgentData.py` | `AgentData`: the fixed format an agent is saved in (common settings, hyperparameters, other data) |
 | `agents/BaselineAgents.py` | `RandomAgent` (either role) and `AStarHider` (hider that plans with A* on the full map) |
-| `agents/training.py`, `agents/train.py` | training / evaluation loop and its command line |
+| `training.py`, `train.py` | training / evaluation loop and its command line |
 | `agents/hiders/`, `agents/seekers/` | one file per algorithm, per role |
 
 ## Adding and training an agent
@@ -84,10 +84,10 @@ Note that values asked by `play.py` override the matching `GridConfig` values.
 Each algorithm is one new file in `agents/hiders/` or `agents/seekers/` (template in that folder's `__init__.py`):
 subclass `AgentBase`, set `algo` and `role`, pass hyperparameters to `super().__init__`, and implement `choose_action` (plus `observe` / `end_episode` for learning). No other file needs editing.
 
-    python -m agents.train agents/seekers/dqn_seeker.py --opponent astar --param gamma=0.95
+    python train.py agents/seekers/dqn_seeker.py --opponent astar --param gamma=0.95
         # saves models/seeker_dqn.pkl, models/seeker_dqn_best.pkl, models/seeker_dqn_history.json
-    python -m agents.train agents/hiders/qlearning_hider.py --opponent models/seeker_dqn.pkl
-    python -m agents.train --resume models/seeker_dqn.pkl --episodes 2000
+    python train.py agents/hiders/qlearning_hider.py --opponent models/seeker_dqn.pkl
+    python train.py --resume models/seeker_dqn.pkl --episodes 2000
     python play.py                       # trained models appear in the opponent menu
 
 ## Environment API

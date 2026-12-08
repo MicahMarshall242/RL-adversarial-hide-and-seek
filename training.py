@@ -1,7 +1,7 @@
 """
 Training and evaluation for any AgentBase learner (hider or seeker).
 
-    from agents.training import make_opponent, train
+    from training import make_opponent, train
     from agents.hiders.qlearning_hider import QLearningHider
     from gridworld import GridConfig, HideSeekEnv
 

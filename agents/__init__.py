@@ -1,11 +1,9 @@
 """
-Agents for Adversarial Hide & Seek.
+Agents for Adversarial Hide & Seek. (Training lives outside this package: training.py and train.py.)
 
     agents/AgentBase.py        AgentBase (the interface every agent has), save / load / load_agent
     agents/AgentData.py        AgentData: the format a saved agent is pickled in
     agents/BaselineAgents.py   non-learning opponents: RandomAgent, AStarHider
-    agents/training.py         run_episode / evaluate / train / make_opponent
-    agents/train.py            command-line trainer:  python -m agents.train agents/hiders/<file>.py
     agents/hiders/             hider agents (one file per algorithm)
     agents/seekers/            seeker agents (one file per algorithm)
 """

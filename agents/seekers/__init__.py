@@ -18,7 +18,7 @@ Seeker agents. Add one file per algorithm, e.g. agents/seekers/dqn_seeker.py:
 
 Name these settings gamma / alpha / epsilon / epsilon_min / epsilon_decay so they are saved in their
 own fields (see agents/AgentData.py).
-Train it with:  python -m agents.train agents/seekers/dqn_seeker.py --opponent astar
+Train it with:  python train.py agents/seekers/dqn_seeker.py --opponent astar
 Load a trained one with  <ClassName>.load("models/<file>.pkl")  or  load_agent("models/<file>.pkl").
 See agents/AgentBase.py for the full interface and the helpers.
 """
