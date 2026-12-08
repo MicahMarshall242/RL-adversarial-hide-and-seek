@@ -50,7 +50,7 @@ GROUPS: dict[str, list[PromptSpec]] = {
     ],
     "Energy": [
         ("max_energy", "Energy limit", int, 1, 100, 10, ""),
-        ("energy_interval", "Energy interval (active steps until 1 energy is lost)", int, 1, 100, 20, "only moving/eating/special steps count; waiting is free"),
+        ("energy_interval", "Energy interval (active steps until 1 energy is lost)", int, 1, 100, 10, "only moving/eating/special steps count; waiting is free"),
     ],
     "Terrain": [
         ("wall_density", "Wall density", float, 0, 1, 0.15, "fraction of cells that are walls, 0 to 1"),
@@ -59,7 +59,7 @@ GROUPS: dict[str, list[PromptSpec]] = {
         ("ice_glob", "Ice glob size", float, 0, 1, 0.5, "0 = scattered, 1 = big patches"),
     ],
     "Food": [
-        ("n_food", "Food supply (cells with food)", int, 10, 500, 10, ""),
+        ("n_food", "Food supply (cells with food)", int, 10, 500, 4, ""),
         ("food_respawn", "Food respawn interval (steps)", int, 1, 1000, 25, ""),
     ],
     "Special abilities": [
