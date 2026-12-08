@@ -106,7 +106,7 @@ StepResult = tuple[dict[str, Observation], dict[str, float], dict[str, bool], di
 @dataclass
 class GridConfig:
     # --- map layout ---
-    size: int = 12                  # grid is size x size cells
+    size: int = 20                  # grid is size x size cells
     wall_density: float = 0.15      # fraction of all cells that are walls (0..1)
     wall_glob: float = 0.5          # 0 = scattered single cells, 1 = a few big blobs
     ice_density: float = 0.10       # fraction of all cells that are ice
@@ -119,7 +119,7 @@ class GridConfig:
 
     # --- energy ---
     max_energy: int = 10
-    energy_interval: int = 4        # active (non-WAIT, not frozen) steps until the agent loses 1 energy; timer resets on each loss
+    energy_interval: int = 10        # active (non-WAIT, not frozen) steps until the agent loses 1 energy; timer resets on each loss
     special_cost: int = 2           # energy spent on a trap (hider) or leap (seeker)
 
     # --- movement dynamics ---
